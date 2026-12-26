@@ -22,7 +22,7 @@ No és un emulador, ni Termux, ni un contenidor a dins d'Android. El carregador 
 | Processador | ✅ | 8 nuclis, fins a 2600 MHz, amb fre de temperatura i repòs profund |
 | Wi-Fi i Bluetooth | ✅ | MediaTek MT6635 |
 | Altaveus | ✅ | Tots dos, amb el volum limitat |
-| Suspensió | ✅ | Al cap d'un minut amb la pantalla apagada; el desperta el botó d'engegada. No s'ha mesurat quanta bateria estalvia |
+| Suspensió | ✅ | Al cap d'un minut amb la pantalla apagada; el desperta el botó d'engegada. Gasta un 5 % de bateria per hora, aproximadament |
 | Bateria | ✅ | Unes 7 hores amb la pantalla encesa |
 | Càrrega | ⚠️ | Lenta (300 mA) i sense control des de Linux |
 | Vibració | ⚠️ | Només amb una ordre al terminal |

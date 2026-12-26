@@ -24,7 +24,7 @@ It is slow, and it stops by itself.
 | Screen on | 278 on average | about 7 |
 | Video | up to 371 | about 5 |
 | Screen off, not suspended | 200-230 | about 9 |
-| Suspended | **not measured yet** | |
+| Suspended | about 90 (one night: 85 % to 55 % in 6 h 20 min) | about 21 |
 
 From a battery with 88 % of its capacity and 1290 cycles. The first 40 minutes of use gave these numbers; heavier use drained it in less.
 
@@ -41,5 +41,4 @@ grep . /sys/class/power_supply/bq28z610-0/{capacity,status,voltage_now,current_n
 
 ## What is left
 
-- Consumption while suspended.
 - Faster charging. It means writing to the charger and watching voltage and temperature from Linux. **A mistake here is a fire hazard.** Charging has only been measured from a PC's USB port.

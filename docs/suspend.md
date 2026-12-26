@@ -19,7 +19,7 @@ Before suspending it does this, and undoes it afterwards:
 | `idle_off=0` in `panfrost` | It hangs now and then (cycles 9, 6 and 2) |
 | `wlan0` down, then a wait of 5 s | It wakes up every second: 24 of 25 sleeps lasted about 1 s |
 
-With all of them and deep CPU idle: 38 short cycles and one of 600 s, no failures. The power button wakes it up (tested after 178 s asleep).
+With all of them and deep CPU idle: 38 short cycles and one of 600 s, no failures. In daily use it has slept 6 h 20 min in one go, and the power button woke it up.
 
 ## How the causes were found
 
@@ -37,6 +37,6 @@ grep . /sys/power/suspend_stats/{success,fail}
 
 ## What is left
 
-- **How much it saves.** Consumption while asleep has not been measured.
+- **It still uses too much**: 85 % to 55 % in 6 h 20 min, about 90 mA, against 200-230 mA awake with the screen off. A phone should use a few mA. What stays on has not been looked into.
 - Deeper states (MCUSYS off) need the vendor's power manager.
 - The phone has no network while asleep: no notifications.
