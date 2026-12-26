@@ -1,0 +1,13 @@
+[Unit]
+Description=Nord 2T: vibration motor (AW8697)
+ConditionPathExists=/usr/local/lib/nord2t/%v/nord2t_haptic.ko
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/insmod /usr/local/lib/nord2t/%v/nord2t_haptic.ko
+ExecStart=/usr/bin/chgrp wheel /sys/bus/i2c/devices/3-005a/ms
+ExecStart=/usr/bin/chmod 220 /sys/bus/i2c/devices/3-005a/ms
+
+[Install]
+WantedBy=multi-user.target

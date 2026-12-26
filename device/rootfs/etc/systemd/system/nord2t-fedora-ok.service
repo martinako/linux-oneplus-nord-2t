@@ -1,0 +1,10 @@
+[Unit]
+Description=Nord 2T: Fedora started well
+RequiresMountsFor=/mnt/debian
+After=gdm.service
+
+[Service]
+ExecStart=/usr/local/sbin/nord2t-fedora-ok
+
+[Install]
+WantedBy=graphical.target

@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Chooses the system for the next boots. Usage (with sudo): nord2t-boot fedora|debian
+R=; [ ! -e /mnt/debian/etc/debian_version ] || R=/mnt/debian
+case ${1:-} in
+debian|fedora) echo "$1" > $R/etc/nord2t-boot; rm -f $R/var/lib/nord2t-fedora.intent; sync;;
+'') ;;
+*) echo "usage: nord2t-boot fedora|debian" >&2; exit 1;;
+esac
+echo "next boot: $(cat $R/etc/nord2t-boot 2>/dev/null || echo debian)"

@@ -1,0 +1,14 @@
+[Unit]
+Description=Nord 2T: sound (two AW882xx speakers)
+ConditionPathExists=/sys/module/clk_op6893_audio/parameters/start
+# After SSH: if this failed, there would still be a way in.
+After=sshd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nord2t-audio
+TimeoutStartSec=40
+
+[Install]
+WantedBy=multi-user.target

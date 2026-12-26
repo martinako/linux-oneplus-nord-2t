@@ -1,0 +1,12 @@
+[Unit]
+Description=Nord 2T: automatic CPU speed
+Before=nord2t-graphics.service gdm.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nord2t-cpu
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target

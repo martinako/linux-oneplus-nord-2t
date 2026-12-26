@@ -1,0 +1,30 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Turns sound on: audio clocks -> AFE -> card. Not done while the kernel boots,
+# so that a failure here cannot keep the phone from starting.
+P=/sys/bus/platform
+echo 1 > /sys/module/clk_op6893_audio/parameters/start || exit 1
+attach() { # driver, device pattern
+	for i in 1 2 3 4 5; do
+		for d in "$P"/devices/$2; do
+			[ -e "$d" ] || continue
+			[ -e "$d/driver" ] && return 0
+			echo "${d##*/}" > "$P/drivers/$1/bind" 2>/dev/null
+		done
+		sleep 1
+	done
+	echo "nord2t-audio: $1 did not bind" >&2
+	return 1
+}
+# 10 s after boot the kernel has already given up on these devices.
+attach mt8192-audio '*audio-controller' && attach mt6893_mt6359 sound || exit 1
+
+# The volume controls appear once the amplifiers have read their file.
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	amixer -c0 cget name=aw_dev_1_volume >/dev/null 2>&1 && break
+	sleep 1
+done
+# Without this output DAPM cannot see where I2S3 ends, and does not power it.
+amixer -q -c0 cset name=I2S3_Out_Mux Dummy_Widget || exit 1
+# LIMIT: 30 = -15 dB. Android protects the speakers in software; nothing does here.
+for i in 0 1; do amixer -q -c0 cset name=aw_dev_${i}_volume 30 || exit 1; done

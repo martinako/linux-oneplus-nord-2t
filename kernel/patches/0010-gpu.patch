@@ -1,0 +1,95 @@
+Subject: drm/panfrost: run on the 21881 and power down when idle
+
+Fixed at the 350 MHz that the bootloader leaves.
+
+---
+ .../boot/dts/mediatek/mt6893-op6893-21881-boot.dts |  8 +++++
+ drivers/gpu/drm/panfrost/panfrost_drv.c            | 42 ++++++++++++++++++++++
+ 2 files changed, 50 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+index 8e4bf33..f991487 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+@@ -120,6 +120,14 @@
+ 	};
+ };
+ 
++/*
++ * Stay on the 350 MHz / 0.75 V that LK leaves: without an OPP table panfrost
++ * never relocks MFGPLL, which hangs other MT6893 boards.
++ */
++&gpu {
++	/delete-property/ operating-points-v2;
++};
++
+ &{/btif@1100c000} {
+ 	status = "okay";
+ };
+diff --git a/drivers/gpu/drm/panfrost/panfrost_drv.c b/drivers/gpu/drm/panfrost/panfrost_drv.c
+index 65093e2..235915e 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_drv.c
++++ b/drivers/gpu/drm/panfrost/panfrost_drv.c
+@@ -972,6 +972,44 @@ MODULE_PARM_DESC(transparent_hugepage, "Use a dedicated tmpfs mount point with T
+ 
+ static const struct panfrost_compatible op6893_gpu_data;
+ 
++/*
++ * panfrost_device_init() takes a runtime PM reference that nothing drops, so
++ * the GPU never powers down. Writing 1 here drops it; 0 takes it back.
++ */
++static struct device *idle_dev;
++static DEFINE_MUTEX(idle_lock);
++static bool idle_off;
++
++static int idle_off_set(const char *val, const struct kernel_param *kp)
++{
++	bool on;
++	int ret = kstrtobool(val, &on);
++
++	if (ret)
++		return ret;
++	guard(mutex)(&idle_lock);
++	if (!idle_dev)
++		return -ENODEV;
++	if (on == idle_off)
++		return 0;
++	if (on) {
++		pm_runtime_mark_last_busy(idle_dev);
++		pm_runtime_put_autosuspend(idle_dev);
++	} else {
++		ret = pm_runtime_resume_and_get(idle_dev);
++		if (ret)
++			return ret;
++	}
++	idle_off = on;
++	return 0;
++}
++
++static const struct kernel_param_ops idle_off_ops = {
++	.set = idle_off_set, .get = param_get_bool,
++};
++module_param_cb(idle_off, &idle_off_ops, &idle_off, 0644);
++MODULE_PARM_DESC(idle_off, "Power the GPU down when idle (default: off)");
++
+ static int panfrost_probe(struct platform_device *pdev)
+ {
+ 	struct panfrost_device *pfdev;
+@@ -1019,6 +1057,8 @@ static int panfrost_probe(struct platform_device *pdev)
+ 	if (err)
+ 		goto err_out2;
+ 
++	scoped_guard(mutex, &idle_lock)
++		idle_dev = pfdev->base.dev;
+ 	return 0;
+ 
+ err_out2:
+@@ -1035,6 +1075,8 @@ static void panfrost_remove(struct platform_device *pdev)
+ {
+ 	struct panfrost_device *pfdev = platform_get_drvdata(pdev);
+ 
++	scoped_guard(mutex, &idle_lock)
++		idle_dev = NULL;
+ 	drm_dev_unregister(&pfdev->base);
+ 	panfrost_gem_shrinker_cleanup(&pfdev->base);
+ 

@@ -1,0 +1,9 @@
+[Unit]
+Description=Nord 2T: the boot with the GPU went well
+After=nord2t-graphics.service
+
+[Service]
+ExecStart=/bin/sh -c 'sleep 45; exec /usr/local/sbin/nord2t-graphics ok'
+
+[Install]
+WantedBy=multi-user.target

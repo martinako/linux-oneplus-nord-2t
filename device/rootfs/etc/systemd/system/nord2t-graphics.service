@@ -1,0 +1,15 @@
+[Unit]
+Description=Nord 2T: GPU and DRM screen
+Before=gdm.service
+After=systemd-udevd.service sshd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nord2t-graphics
+# logind can only hand the graphics card to GNOME if it already existed when logind started
+ExecStartPost=-/usr/bin/systemctl try-restart systemd-logind
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target

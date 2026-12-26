@@ -1,0 +1,10 @@
+# Never commit: partition images, backups or files from the phone or its manufacturer
+*.img
+*.bin
+*.ko
+*.gz
+*.xz
+*.zip
+WIFI
+conninfra.cfg
+backups/

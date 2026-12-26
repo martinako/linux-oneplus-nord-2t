@@ -1,0 +1,211 @@
+Subject: drm/simpledrm: page flipping on the 21881
+
+Draw into a buffer that is not on screen. Report a built-in (DSI) connector,
+so that compositors rotate touch input with the picture.
+
+---
+ drivers/gpu/drm/sysfb/simpledrm.c | 155 +++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 152 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/sysfb/simpledrm.c b/drivers/gpu/drm/sysfb/simpledrm.c
+index 21ddf45..c238515 100644
+--- a/drivers/gpu/drm/sysfb/simpledrm.c
++++ b/drivers/gpu/drm/sysfb/simpledrm.c
+@@ -21,6 +21,7 @@
+ #include <drm/drm_device.h>
+ #include <drm/drm_drv.h>
+ #include <drm/drm_fbdev_shmem.h>
++#include <drm/drm_format_helper.h>
+ #include <drm/drm_framebuffer.h>
+ #include <drm/drm_gem_atomic_helper.h>
+ #include <drm/drm_gem_framebuffer_helper.h>
+@@ -251,6 +252,14 @@ struct simpledrm_device {
+ 	struct drm_crtc crtc;
+ 	struct drm_encoder encoder;
+ 	struct drm_connector connector;
++
++	/* OP6893 21881: the three scanout buffers LK reserves, see flip_init */
++	struct {
++		struct iosys_map map;
++		struct drm_rect dirty;	/* older than the desktop */
++		u32 addr;
++	} flip[3];
++	bool can_flip;
+ };
+ 
+ /*
+@@ -574,8 +583,144 @@ static const u64 simpledrm_primary_plane_format_modifiers[] = {
+ 	DRM_SYSFB_PLANE_FORMAT_MODIFIERS,
+ };
+ 
++#if IS_ENABLED(CONFIG_ARM64_OP6893_21881)
++bool op6893_fbkick_busy(u32 *front, u32 *pending);
++void op6893_fbkick_flip(u32 addr);
++void op6893_fbkick_release(u32 addr);
++
++#define FLIP_BASE	0x76e10000
++#define FLIP_SIZE	0x9f6000	/* three of them fit in LK's 0x1df0000 */
++
++static void simpledrm_flip_all_dirty(struct simpledrm_device *sdev)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(sdev->flip); i++)
++		drm_rect_init(&sdev->flip[i].dirty, 0, 0,
++			      sdev->sysfb.fb_mode.hdisplay,
++			      sdev->sysfb.fb_mode.vdisplay);
++}
++
++/* simplefb and the console only know the first buffer. */
++static void simpledrm_flip_release(void *unused)
++{
++	op6893_fbkick_release(FLIP_BASE);
++}
++
++static void simpledrm_flip_init(struct simpledrm_device *sdev,
++				struct platform_device *pdev, struct resource *mem)
++{
++	u32 front, pending;
++	void __iomem *p;
++	int i;
++
++	if (mem->start != FLIP_BASE || resource_size(mem) != FLIP_SIZE ||
++	    !op6893_fbkick_busy(&front, &pending))
++		return;
++	sdev->flip[0].addr = FLIP_BASE;
++	sdev->flip[0].map = sdev->sysfb.fb_addr;
++	for (i = 1; i < ARRAY_SIZE(sdev->flip); i++) {
++		sdev->flip[i].addr = FLIP_BASE + i * FLIP_SIZE;
++		p = devm_ioremap_wc(&pdev->dev, sdev->flip[i].addr, FLIP_SIZE);
++		if (!p)
++			return;
++		iosys_map_set_vaddr_iomem(&sdev->flip[i].map, p);
++	}
++	if (devm_add_action_or_reset(&pdev->dev, simpledrm_flip_release, NULL))
++		return;
++	simpledrm_flip_all_dirty(sdev);
++	sdev->can_flip = true;
++	drm_info(&sdev->sysfb.dev, "page flipping between 3 buffers\n");
++}
++
++static void simpledrm_rect_union(struct drm_rect *r, const struct drm_rect *o)
++{
++	if (!drm_rect_visible(r)) {
++		*r = *o;
++		return;
++	}
++	r->x1 = min(r->x1, o->x1);
++	r->y1 = min(r->y1, o->y1);
++	r->x2 = max(r->x2, o->x2);
++	r->y2 = max(r->y2, o->y2);
++}
++
++/*
++ * Draw into a buffer that is neither on screen nor queued, then queue it. With
++ * three there is always one, so this never waits for the panel. Damage equals
++ * destination coordinates: the plane is full screen, unscaled, at 0,0.
++ */
++static void simpledrm_plane_atomic_update(struct drm_plane *plane,
++					  struct drm_atomic_commit *state)
++{
++	struct drm_plane_state *old_state = drm_atomic_get_old_plane_state(state, plane);
++	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
++	struct drm_sysfb_plane_state *sysfb_state = to_drm_sysfb_plane_state(new_state);
++	struct drm_sysfb_device *sysfb = to_drm_sysfb_device(plane->dev);
++	struct simpledrm_device *sdev = container_of(sysfb, struct simpledrm_device, sysfb);
++	unsigned int pitch = sysfb->fb_pitch;
++	struct drm_framebuffer *fb = new_state->fb;
++	struct drm_rect damage, clip;
++	struct iosys_map dst;
++	u32 front, pending;
++	int i, idx;
++
++	if (!sdev->can_flip || new_state->src_x || new_state->src_y ||
++	    new_state->dst.x1 || new_state->dst.y1) {
++		drm_sysfb_plane_helper_atomic_update(plane, state);
++		return;
++	}
++	if (!drm_atomic_helper_damage_merged(old_state, new_state, &damage))
++		return;
++	for (i = 0; i < ARRAY_SIZE(sdev->flip); i++)
++		simpledrm_rect_union(&sdev->flip[i].dirty, &damage);
++
++	op6893_fbkick_busy(&front, &pending);
++	for (i = 0; i < ARRAY_SIZE(sdev->flip) - 1; i++)
++		if (sdev->flip[i].addr != front && sdev->flip[i].addr != pending)
++			break;
++
++	if (drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE))
++		return;
++	if (drm_dev_enter(plane->dev, &idx)) {
++		clip = sdev->flip[i].dirty;
++		if (drm_rect_intersect(&clip, &new_state->dst)) {
++			dst = sdev->flip[i].map;
++			iosys_map_incr(&dst, drm_fb_clip_offset(pitch, sysfb->fb_format, &clip));
++			sysfb_state->blit_to_crtc(&dst, &pitch, sysfb_state->base.data, fb,
++						  &clip, &sysfb_state->base.fmtcnv_state);
++		}
++		drm_rect_init(&sdev->flip[i].dirty, 0, 0, 0, 0);
++		wmb(); /* write-combined pixels before the scanout switch */
++		sysfb->fb_addr = sdev->flip[i].map;
++		op6893_fbkick_flip(sdev->flip[i].addr);
++		drm_dev_exit(idx);
++	}
++	drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
++}
++
++static void simpledrm_plane_atomic_disable(struct drm_plane *plane,
++					   struct drm_atomic_commit *state)
++{
++	struct drm_sysfb_device *sysfb = to_drm_sysfb_device(plane->dev);
++
++	drm_sysfb_plane_helper_atomic_disable(plane, state);
++	simpledrm_flip_all_dirty(container_of(sysfb, struct simpledrm_device, sysfb));
++}
++#else
++static void simpledrm_flip_init(struct simpledrm_device *sdev,
++				struct platform_device *pdev, struct resource *mem) { }
++#define simpledrm_plane_atomic_update drm_sysfb_plane_helper_atomic_update
++#define simpledrm_plane_atomic_disable drm_sysfb_plane_helper_atomic_disable
++#endif
++
+ static const struct drm_plane_helper_funcs simpledrm_primary_plane_helper_funcs = {
+-	DRM_SYSFB_PLANE_HELPER_FUNCS,
++	.begin_fb_access = drm_sysfb_plane_helper_begin_fb_access,
++	.end_fb_access = drm_gem_end_shadow_fb_access,
++	.atomic_check = drm_sysfb_plane_helper_atomic_check,
++	.atomic_update = simpledrm_plane_atomic_update,
++	.atomic_disable = simpledrm_plane_atomic_disable,
++	.get_scanout_buffer = drm_sysfb_plane_helper_get_scanout_buffer,
+ };
+ 
+ static const struct drm_plane_funcs simpledrm_primary_plane_funcs = {
+@@ -808,6 +953,7 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
+ 			return ERR_PTR(-ENOMEM);
+ 
+ 		iosys_map_set_vaddr_iomem(&sysfb->fb_addr, screen_base);
++		simpledrm_flip_init(sdev, pdev, mem);
+ 	}
+ 
+ 	/*
+@@ -865,7 +1011,9 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
+ 
+ 	connector = &sdev->connector;
+ 	ret = drm_connector_init(dev, connector, &simpledrm_connector_funcs,
+-				 DRM_MODE_CONNECTOR_Unknown);
++				 /* Built-in panel: compositors rotate touch input with it */
++				 IS_ENABLED(CONFIG_ARM64_OP6893_21881) ?
++				 DRM_MODE_CONNECTOR_DSI : DRM_MODE_CONNECTOR_Unknown);
+ 	if (ret)
+ 		return ERR_PTR(ret);
+ 	drm_connector_helper_add(connector, &simpledrm_connector_helper_funcs);
+@@ -958,7 +1106,8 @@ MODULE_DEVICE_TABLE(of, simpledrm_of_match_table);
+ 
+ static struct platform_driver simpledrm_platform_driver = {
+ 	.driver = {
+-		.name = "simple-framebuffer", /* connect to sysfb */
++		/* Not "simple-framebuffer": built-in simplefb already owns it. */
++		.name = "simpledrm",
+ 		.of_match_table = simpledrm_of_match_table,
+ 		.pm = pm_sleep_ptr(&simpledrm_pm_ops),
+ 	},

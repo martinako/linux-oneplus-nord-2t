@@ -1,0 +1,7 @@
+[Unit]
+Description=Nord 2T: battery log
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/nord2t-battery-log
+LogLevelMax=notice

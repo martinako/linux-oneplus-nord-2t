@@ -1,0 +1,25 @@
+Subject: arm64: dts: op6893-21881: touchscreen
+
+---
+ arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+index 165abb4..2a96b23 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+@@ -61,6 +61,14 @@
+ 	};
+ };
+ 
++/*
++ * FT3518 touch. Stock .3102 DTBO entry 7 (project_id 0x5579 = 21881):
++ * 0x38, IRQ GPIO 21 falling edge, reset GPIO 20, 3.0 V from mt6360 ldo2.
++ */
++&{/soc/i2c@11015000/touchscreen@38} {
++	interrupts-extended = <&pio 21 IRQ_TYPE_EDGE_FALLING>;
++};
++
+ /* Allow reboot("bootloader") from the shell (rb), as on 21651. */
+ &watchdog {
+ 	compatible = "mediatek,mt6589-wdt", "syscon", "simple-mfd";

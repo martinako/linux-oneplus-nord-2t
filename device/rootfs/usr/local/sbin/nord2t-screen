@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Power button: turns the screen off and locks it, or turns it on. It also goes off by itself after
+10 minutes without use, unless a video is playing.
+While the screen is off, touch input is grabbed and reaches no program.
+After a minute off, the phone suspends, unless it is plugged in or playing sound.
+The power button wakes it up. Wi-Fi is off while it sleeps: it would wake it every second."""
+import atexit, fcntl, glob, os, select, signal, struct, subprocess, sys, time
+EV = struct.Struct("llHHi")
+KEY_POWER, EVIOCGRAB = 116, 0x40044590
+BL = "/sys/class/backlight/panel/bl_power"
+IDLE = 600
+SLEEP_AFTER, PAUSE = 60, 5  # seconds with the screen off before suspending, and awake before trying again
+
+def open_input(name):
+    for e in sorted(os.listdir("/sys/class/input")):
+        if e.startswith("event") and name in open(f"/sys/class/input/{e}/device/name").read():
+            return os.open(f"/dev/input/{e}", os.O_RDONLY | os.O_NONBLOCK)
+    raise SystemExit(f"input device {name} not found")
+
+def screen(on):
+    if on:
+        open(BL, "w").write("0")
+    fcntl.ioctl(touch, EVIOCGRAB, 0 if on else 1)
+    if not on:
+        open(BL, "w").write("4")
+        # Once it is dark. GNOME asks for the password; a desktop without a lock screen ignores this.
+        output("loginctl", "lock-sessions")
+
+def read(f):
+    try:
+        return open(f).read()
+    except OSError:
+        return ""
+
+def output(*command):
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+def in_use():
+    """Is there a video (or anything asking to keep the screen on), or someone using a mouse or keyboard?"""
+    uid = "".join(l[11:] for l in read("/run/systemd/seats/seat0").splitlines() if l.startswith("ACTIVE_UID="))
+    if not uid:
+        return False
+    def call(*what):
+        try:  # the session bus only answers to its own user
+            return subprocess.run(["busctl", f"--address=unix:path=/run/user/{uid}/bus", "call", *what], user=int(uid),
+                                  group=int(uid), extra_groups=[], capture_output=True, text=True, timeout=5).stdout.split()
+        except (OSError, subprocess.SubprocessError):
+            return []
+    video = call("org.gnome.SessionManager", "/org/gnome/SessionManager", "org.gnome.SessionManager", "IsInhibited", "u", "8")
+    idle = call("org.gnome.Mutter.IdleMonitor", "/org/gnome/Mutter/IdleMonitor/Core", "org.gnome.Mutter.IdleMonitor", "GetIdletime")
+    return video == ["b", "true"] or (len(idle) == 2 and int(idle[1]) < IDLE * 1000)
+
+def can_sleep():
+    if "freeze" not in read("/sys/power/state"):
+        return False
+    # Unless systemd owns the hardware watchdog, it would reboot the phone after 30 s of sleep.
+    if not any("watchdog" in os.readlink(f) for f in glob.glob("/proc/1/fd/*") if os.path.islink(f)):
+        return False
+    if any(read(f).strip() != "not attached" for f in glob.glob("/sys/class/udc/*/state")):
+        return False
+    if any(int(read(f) or 0) > 0 for f in glob.glob("/sys/class/power_supply/*/current_now")):
+        return False  # charging
+    if any(read(f).strip() != "closed" for f in glob.glob("/proc/asound/card*/pcm*/sub*/status")):
+        return False
+    bt = output("busctl", "--json=short", "call", "org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")
+    if bt is None or '"data":"active"' in bt:
+        return False
+    # A program that asks not to sleep (an update, for example).
+    no = output("busctl", "get-property", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "BlockInhibited")
+    return no is not None and "sleep" not in no.strip().strip('"').replace('s "', "").split(":")
+
+def presses():
+    # The first mtk-pmic-keys line is the press of the power button.
+    for l in read("/proc/interrupts").splitlines():
+        if "mtk-pmic-keys" in l:
+            return sum(int(n) for n in l.split()[1:1 + os.cpu_count()])
+    return 0
+
+def gpu(idle_off):
+    # If the GPU had already powered itself down when the phone suspends, sometimes the system never comes back.
+    try:
+        open("/sys/module/panfrost/parameters/idle_off", "w").write(idle_off)
+    except OSError:
+        pass  # no GPU
+
+def wifi(on):
+    """Turns Wi-Fi off if it is on, or turns back on what we had turned off."""
+    global wifi_off
+    if on and wifi_off:
+        output("ip", "link", "set", "wlan0", "up")
+        wifi_off = False
+    elif not on and int(read("/sys/class/net/wlan0/flags") or "0", 16) & 1:
+        output("ip", "link", "set", "wlan0", "down")
+        wifi_off = True
+
+def suspend():
+    """Suspends the phone. Returns True if the power button woke it up."""
+    # With the consoles suspended, the system hangs on the way down.
+    open("/sys/module/printk/parameters/console_suspend", "w").write("N")
+    before = presses()
+    gpu("0")
+    try:
+        with open("/sys/power/state", "w") as f:
+            f.write("freeze")
+    except OSError:
+        pass  # a pending interrupt stopped it: it will be tried again
+    gpu("1")
+    time.sleep(0.3)
+    button = presses() > before
+    try:
+        while d := os.read(keys, EV.size * 64):
+            button |= any((t, c, v) == (1, KEY_POWER, 1) for _, _, t, c, v in EV.iter_unpack(d))
+    except BlockingIOError:
+        pass
+    return button
+
+keys, touch = open_input("mtk-pmic-keys"), open_input("ft5x06")
+lit, used = True, time.monotonic()
+wifi_off = False
+atexit.register(wifi, True)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit())
+next_try, times, slept = 0, 0, 0
+open(BL, "w").write("0")
+while True:
+    r, _, _ = select.select([keys, touch], [], [], 30 if lit else PAUSE)
+    for fd in r:
+        d = os.read(fd, EV.size * 64)
+        if fd == touch:
+            used = time.monotonic()
+            continue
+        for _, _, t, c, v in EV.iter_unpack(d):
+            if (t, c, v) == (1, KEY_POWER, 1):
+                lit, used = not lit, time.monotonic()
+                screen(lit)
+                next_try = used + SLEEP_AFTER
+    ready = not lit and not r and time.monotonic() >= next_try and can_sleep()
+    if ready and not wifi_off:
+        wifi(False)
+        if wifi_off:
+            continue  # the chip still wakes the phone for a few seconds: sleep on the next round, after PAUSE
+    if ready:
+        t = time.clock_gettime(time.CLOCK_BOOTTIME)
+        lit = suspend()
+        times, slept = times + 1, slept + time.clock_gettime(time.CLOCK_BOOTTIME) - t
+        used = time.monotonic()
+        next_try = used + PAUSE
+        if lit:
+            screen(True)
+            print(f"woken by the button: slept {slept:.0f} s in {times} times", flush=True)
+            times = slept = 0
+    if lit or (not r and time.monotonic() >= next_try and not ready):
+        wifi(True)  # turned on, or it can no longer sleep (it was plugged in, for example)
+    if lit and time.monotonic() - used > IDLE and in_use():
+        used = time.monotonic() - IDLE + 60  # look again in a minute
+    if lit and time.monotonic() - used > IDLE:
+        lit = False
+        next_try = time.monotonic() + SLEEP_AFTER
+        screen(False)

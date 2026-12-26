@@ -1,0 +1,30 @@
+# Defaults for touch. Anything can be changed in Settings. nord2t-screen handles the screen and suspend.
+[org/gnome/desktop/a11y/applications]
+screen-keyboard-enabled=true
+[org/gnome/desktop/session]
+idle-delay=uint32 0
+[org/gnome/desktop/interface]
+show-battery-percentage=true
+enable-hot-corners=false
+[org/gnome/settings-daemon/plugins/power]
+sleep-inactive-ac-type='nothing'
+sleep-inactive-battery-type='nothing'
+power-button-action='nothing'
+idle-dim=false
+[org/gnome/software]
+download-updates=false
+[org/gnome/nautilus/icon-view]
+default-zoom-level='large'
+[org/gnome/shell]
+always-show-log-out=true
+enabled-extensions=['dash-to-dock@micxgx.gmail.com', 'nord2t-keyboard@nord2t', 'nord2t-touch@nord2t']
+[org/gnome/shell/extensions/dash-to-dock]
+dock-position='BOTTOM'
+dock-fixed=false
+intellihide-mode='ALL_WINDOWS'
+show-show-apps-button=true
+show-apps-at-top=true
+dash-max-icon-size=64
+disable-overview-on-startup=true
+show-trash=false
+show-mounts=false

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Rotate screen
+Name[ca]=Gira la pantalla
+Comment=Switch between portrait and landscape
+Comment[ca]=Canvia entre vertical i horitzontal
+Exec=nord2t-rotate
+Icon=object-rotate-right-symbolic
+Categories=Utility;

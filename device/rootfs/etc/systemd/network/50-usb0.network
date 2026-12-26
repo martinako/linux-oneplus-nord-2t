@@ -1,0 +1,15 @@
+[Match]
+Name=usb0
+[Network]
+DNS=10.15.19.2
+Address=10.15.19.1/24
+DHCPServer=yes
+[Route]
+# Wi-Fi (metric 100) goes first; the cable is the fallback
+Gateway=10.15.19.2
+Metric=1000
+[DHCPServer]
+PoolOffset=10
+PoolSize=10
+EmitDNS=no
+EmitRouter=no

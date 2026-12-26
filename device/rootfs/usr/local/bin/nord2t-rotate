@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Rotates GNOME's screen until the next login (without --persistent it asks for no confirmation).
+# Usage: nord2t-rotate [portrait|landscape]   (nothing: toggle)
+set -eu
+case "${1:-}" in
+portrait) T=normal ;;
+landscape) T=270 ;;
+"") gdctl show | grep -qE 'Transform: (90|270)' && T=normal || T=270 ;;
+*) echo "usage: $0 [portrait|landscape]" >&2; exit 2 ;;
+esac
+# In landscape, scale 2 only leaves 540 points of height: some windows do not fit.
+[ $T = 270 ] && E=1.25 || E=2
+C=$(gdctl show | sed -n 's/.*Monitor \([^ ]*-[0-9]*\) .*/\1/p' | head -1)
+exec gdctl set --logical-monitor --primary --scale $E --transform $T --monitor "$C"

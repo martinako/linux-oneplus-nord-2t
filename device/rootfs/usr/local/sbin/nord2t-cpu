@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# At boot: automatic speed for the big cores (nord2t_cpu.ko) and deep idle for all of them.
+# Safety fuse: if the previous boot did not go well, this one stays at the bootloader's speed (slow).
+# To try again: rm /var/lib/nord2t-cpu.intent
+set -eu
+M=/usr/local/lib/nord2t/$(uname -r)/nord2t_cpu.ko; I=/var/lib/nord2t-cpu.intent
+[ -e "$M" ] || { echo "no module for $(uname -r)"; exit 0; }
+[ ! -e $I ] || { echo "the last boot did not go well: bootloader speed"; exit 0; }
+touch $I; sync
+insmod "$M"
+# Shared cache and path to RAM: 800 -> 1400 MHz (going higher gains almost nothing).
+echo 1400 > /sys/module/nord2t_cpu/parameters/cci_mhz
+# Cores that power off when idle. The kernel starts with this disabled.
+for f in /sys/devices/system/cpu/cpu[0-7]/cpuidle/state[12]/disable; do [ ! -e "$f" ] || echo 0 > "$f"; done
+systemd-run --quiet --collect --on-active=60 /bin/sh -c "rm -f $I; sync"

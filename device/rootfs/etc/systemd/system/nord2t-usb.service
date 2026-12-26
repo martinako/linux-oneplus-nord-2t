@@ -1,0 +1,14 @@
+[Unit]
+Description=Nord 2T: USB network and serial console
+DefaultDependencies=no
+After=sys-kernel-config.mount
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nord2t-usb
+
+[Install]
+WantedBy=sysinit.target

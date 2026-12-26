@@ -1,0 +1,7 @@
+{
+  "uuid": "nord2t-keyboard@nord2t",
+  "name": "Big keyboard",
+  "description": "A bigger, centred on-screen keyboard that opens whenever a text field gets the focus.",
+  "shell-version": ["51"],
+  "session-modes": ["user", "unlock-dialog"]
+}

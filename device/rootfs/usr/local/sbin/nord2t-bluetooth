@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Turns Bluetooth on and checks that the kernel created the SMP channel (0x0006).
+# Without SMP, low-energy mice and keyboards connect but do not pair.
+# At boot it is sometimes missing; turning the adapter off and on creates it.
+set -eu
+S=/sys/module/bt_drv_6893/parameters/hci_start
+L=/sys/kernel/debug/bluetooth/l2cap
+smp() { awk '$7 == "0x0006" { t = 1 } END { exit !t }' $L; }
+sleep 10   # any earlier, and Wi-Fi could no longer connect
+echo 1 > $S
+for i in $(seq 1 15); do bluetoothctl show 2>/dev/null | grep -q "Powered: yes" && break; sleep 1; done
+sleep 2
+for i in 1 2 3; do
+	smp && { echo "SMP ready (try $i)"; exit 0; }
+	echo "no SMP: turning the adapter off and on"
+	bluetoothctl power off >/dev/null; sleep 2; bluetoothctl power on >/dev/null; sleep 3
+done
+smp || { echo "no SMP: low-energy mice will not work" >&2; exit 1; }

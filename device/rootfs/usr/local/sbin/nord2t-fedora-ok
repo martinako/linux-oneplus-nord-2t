@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Fedora has reached the desktop: remove the fuse, so that the next boot is Fedora too.
+I=/mnt/debian/var/lib/nord2t-fedora.intent
+for i in $(seq 60); do
+	sleep 3
+	# The desktop (login screen or session) and the USB network, to be able to get in from the PC
+	pgrep -x gnome-shell >/dev/null && [ -e /sys/class/net/usb0 ] || continue
+	sleep 30; pgrep -x gnome-shell >/dev/null || continue
+	rm -f $I; sync; exit 0
+done
+echo "no desktop: the next boot will be Debian" >&2; exit 1

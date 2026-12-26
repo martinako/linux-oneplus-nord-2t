@@ -1,0 +1,6 @@
+{
+	"uuid": "nord2t-touch@nord2t",
+	"name": "Touch gestures and bigger icons",
+	"description": "Press and hold to right-click or drag, and bigger application icons.",
+	"shell-version": ["51"]
+}

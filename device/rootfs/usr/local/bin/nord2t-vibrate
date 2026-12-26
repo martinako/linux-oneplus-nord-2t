@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Vibrates for the given milliseconds (60 by default, 1000 at most).
+echo "${1:-60}" > /sys/bus/i2c/devices/3-005a/ms

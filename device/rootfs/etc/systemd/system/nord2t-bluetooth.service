@@ -1,0 +1,14 @@
+[Unit]
+Description=Nord 2T: Bluetooth (MT6635)
+ConditionPathExists=/sys/module/bt_drv_6893/parameters/hci_start
+# Same chip: with Bluetooth on right after Wi-Fi, Wi-Fi can join no network
+# (status_code=16) until a reboot. With 10 s in between, it can.
+After=nord2t-wifi.service
+
+[Service]
+Type=simple
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nord2t-bluetooth
+
+[Install]
+WantedBy=multi-user.target

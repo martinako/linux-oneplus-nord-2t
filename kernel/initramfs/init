@@ -1,0 +1,57 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: MIT
+# Finds the userdata partition and starts Fedora (/fedora) or the Debian base system (/).
+# If neither is there, falls back to /rescue: a BusyBox shell over USB.
+/bin/busybox mkdir -p /proc /sys /dev /newroot
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev
+# grep, cut and sleep do not exist until these links do.
+/bin/busybox --install -s /bin 2>/dev/null
+log() { echo "<5>nord2t-init: $*" > /dev/kmsg; }    # kernel log only
+warn() { echo "<0>nord2t-init: $*" > /dev/kmsg; }   # also on the screen
+
+grep -q nord2t.rescue /proc/cmdline && { warn "rescue shell requested"; exec /rescue; }
+
+DEV=""
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    for u in /sys/class/block/*/uevent; do
+        if grep -q '^PARTNAME=userdata$' "$u"; then
+            DEV=/dev/$(grep '^DEVNAME=' "$u" | cut -d= -f2)
+        fi
+    done
+    [ -n "$DEV" ] && [ -b "$DEV" ] && break
+    sleep 1
+done
+log "userdata=$DEV"
+
+if [ -n "$DEV" ] && /bin/busybox mount -t ext4 -o rw,noatime "$DEV" /newroot 2>/dev/null; then
+    if [ -x /newroot/sbin/init ] || [ -L /newroot/sbin/init ]; then
+        # Safety fuse: if Fedora did not reach the desktop last time, start Debian.
+        F=/newroot/fedora; I=/newroot/var/lib/nord2t-fedora.intent
+        if [ "$(cat /newroot/etc/nord2t-boot 2>/dev/null)" = fedora ] && [ -L $F/sbin/init -o -x $F/sbin/init ]; then
+            if [ -e $I ]; then
+                warn "Fedora did not finish starting last time: Debian"
+            else
+                log "Fedora. For Debian, hold a volume button now"
+                if volkey 3; then
+                    log "volume button: Debian"
+                elif : > $I && sync && /bin/busybox mount --bind $F /newroot/fedora; then
+                    /bin/busybox umount /proc /sys 2>/dev/null
+                    /bin/busybox mount --move /dev $F/dev 2>/dev/null || /bin/busybox umount /dev
+                    exec /bin/busybox switch_root $F /sbin/init
+                fi
+            fi
+        fi
+        log "starting Debian"
+        /bin/busybox umount /proc /sys 2>/dev/null
+        /bin/busybox mount --move /dev /newroot/dev 2>/dev/null || /bin/busybox umount /dev
+        exec /bin/busybox switch_root /newroot /sbin/init
+    fi
+    warn "userdata has no /sbin/init"
+    /bin/busybox umount /newroot
+else
+    warn "userdata is not ext4 (Android?) or could not be mounted"
+fi
+/bin/busybox umount /dev /sys /proc 2>/dev/null
+exec /rescue

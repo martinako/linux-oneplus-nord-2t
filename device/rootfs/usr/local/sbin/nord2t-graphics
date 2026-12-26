@@ -1,0 +1,31 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Before the desktop starts: turns the GPU on and moves the screen from simplefb to simpledrm.
+# Safety fuse: if the previous boot did not go well, this one runs without the GPU, and GNOME will not start.
+# To try again: rm /var/lib/nord2t-gpu.intent
+set -eu
+D=/usr/local/lib/nord2t/$(uname -r); F=76e10000.framebuffer; B=/sys/bus/platform/drivers
+I=/var/lib/nord2t-gpu.intent
+if [ "${1:-}" = ok ]; then rm -f $I; sync; exit 0; fi
+# 60 frames/s when the panel gives no sync signal (the kernel starts with 33 ms).
+P=/sys/module/op6893_fbkick/parameters/period_ms; [ ! -w $P ] || echo 16 > $P
+[ -d "$D/gpu" ] || { echo "no modules for $(uname -r)"; exit 0; }
+[ ! -e $I ] || { echo "the last boot with the GPU did not go well: not using it"; exit 0; }
+touch $I; sync
+# The modules are kept out of /lib/modules on purpose: udev would load them at boot,
+# and a GPU failure could keep the phone from starting.
+load() { [ -e "/sys/module/$(echo "$1" | tr - _)" ] || insmod "$D/gpu/$1.ko"; }
+for m in drm_panel_orientation_quirks drm gpu-sched drm_shmem_helper panfrost; do load $m; done
+sleep 1
+ls /dev/dri/renderD*
+# Power the GPU down when it draws nothing.
+P=/sys/module/panfrost/parameters/idle_off; [ ! -w $P ] || echo 1 > $P
+for m in drm_kms_helper drm_sysfb_helper; do load $m; done
+echo $F > $B/simple-framebuffer/unbind
+load simpledrm || true
+udevadm settle -t 5 || true
+if [ ! -e /dev/dri/by-path/platform-$F-card ]; then
+	echo "simpledrm did not come up: back to simplefb" >&2
+	[ -e $B/simple-framebuffer/$F ] || echo $F > $B/simple-framebuffer/bind
+	exit 1
+fi

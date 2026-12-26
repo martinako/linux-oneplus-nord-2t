@@ -1,0 +1,13 @@
+[Unit]
+Description=Nord 2T: Wi-Fi (MT6635)
+ConditionPathExists=/dev/wmtWifi
+Before=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nord2t-wifi
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

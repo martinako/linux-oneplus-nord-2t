@@ -1,0 +1,113 @@
+Subject: cpuidle: sleep states for the 21881, off until enabled
+
+---
+ .../boot/dts/mediatek/mt6893-op6893-21881-boot.dts | 85 ++++++++++++++++++++++
+ drivers/cpuidle/dt_idle_states.c                   |  2 +
+ 2 files changed, 87 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+index ae259c3..9ee6f3e 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+@@ -378,3 +378,88 @@
+ 		};
+ 	};
+ };
++
++/*
++ * PSCI sleep states with the vendor's parameters (mt6893.dts). They start
++ * disabled; user space enables each one through sysfs. The MCUSYS and s2idle
++ * states need the vendor's power manager and stay out.
++ */
++/ {
++	cpus {
++		idle-states {
++			entry-method = "psci";
++
++			cpuoff_l: cpuoff-l {
++				compatible = "arm,idle-state";
++				arm,psci-suspend-param = <0x00010001>;
++				local-timer-stop;
++				entry-latency-us = <50>;
++				exit-latency-us = <100>;
++				min-residency-us = <1600>;
++				op6893,off-by-default;
++			};
++
++			cpuoff_b: cpuoff-b {
++				compatible = "arm,idle-state";
++				arm,psci-suspend-param = <0x00010001>;
++				local-timer-stop;
++				entry-latency-us = <50>;
++				exit-latency-us = <100>;
++				min-residency-us = <1400>;
++				op6893,off-by-default;
++			};
++
++			clusteroff_l: clusteroff-l {
++				compatible = "arm,idle-state";
++				arm,psci-suspend-param = <0x01010001>;
++				local-timer-stop;
++				entry-latency-us = <100>;
++				exit-latency-us = <250>;
++				min-residency-us = <2100>;
++				op6893,off-by-default;
++			};
++
++			clusteroff_b: clusteroff-b {
++				compatible = "arm,idle-state";
++				arm,psci-suspend-param = <0x01010001>;
++				local-timer-stop;
++				entry-latency-us = <100>;
++				exit-latency-us = <250>;
++				min-residency-us = <1900>;
++				op6893,off-by-default;
++			};
++		};
++	};
++};
++
++&cpu0 {
++	cpu-idle-states = <&cpuoff_l &clusteroff_l>;
++};
++
++&cpu1 {
++	cpu-idle-states = <&cpuoff_l &clusteroff_l>;
++};
++
++&cpu2 {
++	cpu-idle-states = <&cpuoff_l &clusteroff_l>;
++};
++
++&cpu3 {
++	cpu-idle-states = <&cpuoff_l &clusteroff_l>;
++};
++
++&cpu4 {
++	cpu-idle-states = <&cpuoff_b &clusteroff_b>;
++};
++
++&cpu5 {
++	cpu-idle-states = <&cpuoff_b &clusteroff_b>;
++};
++
++&cpu6 {
++	cpu-idle-states = <&cpuoff_b &clusteroff_b>;
++};
++
++&cpu7 {
++	cpu-idle-states = <&cpuoff_b &clusteroff_b>;
++};
+diff --git a/drivers/cpuidle/dt_idle_states.c b/drivers/cpuidle/dt_idle_states.c
+index 558d498..8b1d6a1 100644
+--- a/drivers/cpuidle/dt_idle_states.c
++++ b/drivers/cpuidle/dt_idle_states.c
+@@ -79,6 +79,8 @@ static int init_state_node(struct cpuidle_state *idle_state,
+ 	idle_state->flags = CPUIDLE_FLAG_RCU_IDLE;
+ 	if (of_property_read_bool(state_node, "local-timer-stop"))
+ 		idle_state->flags |= CPUIDLE_FLAG_TIMER_STOP;
++	if (of_property_read_bool(state_node, "op6893,off-by-default"))
++		idle_state->flags |= CPUIDLE_FLAG_OFF;
+ 	/*
+ 	 * TODO:
+ 	 *	replace with kstrdup and pointer assignment when name

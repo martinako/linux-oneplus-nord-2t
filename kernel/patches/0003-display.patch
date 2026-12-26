@@ -1,0 +1,648 @@
+Subject: arm64: op6893: refresh the 21881 panel
+
+The panel is in command mode and only shows what it is sent. Send frames on
+its tearing-effect signal, only when something changed, and flip between
+buffers. Also: brightness, recovery of a stalled path, no bootloader text,
+and no corner mask read from memory that the bootloader does not reserve.
+
+---
+ arch/arm64/Kconfig                                 |   7 +
+ .../boot/dts/mediatek/mt6893-op6893-21881-boot.dts |  23 ++
+ .../dts/mediatek/mt6893-op6893-21881-nofbkick.dts  |  15 +
+ arch/arm64/kernel/Makefile                         |   3 +
+ arch/arm64/kernel/op6893-fbkick.c                  | 400 +++++++++++++++++++--
+ arch/arm64/kernel/op6893-fdt.c                     |   3 +-
+ 6 files changed, 427 insertions(+), 24 deletions(-)
+
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index 8929f74..740e04d 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -2615,6 +2615,13 @@ config ARM64_OP6893_21881
+ 	help
+ 	  Embed the OnePlus Nord 2T (karen) board device tree.
+ 
++config ARM64_OP6893_21881_NOFBKICK
++	bool "21881 board device tree without the fbkick refresher"
++	depends on ARM64_OP6893_21881
++	help
++	  Diagnostic variant of the 21881 board: keep the LK framebuffer but do
++	  not bind the fbkick driver.
++
+ config ARM64_OP6893_21651
+ 	bool "Use the OP6893 21651 board device tree"
+ 	depends on ARM64_OP6893_BRINGUP
+diff --git a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+index 1a18dfa..165abb4 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+@@ -20,6 +20,29 @@
+ 	/delete-node/ fbkick;
+ 	/delete-node/ gpu-probe;
+ 
++	/*
++	 * Same scanout as 21651. LK reserves mblock-18-framebuffer at
++	 * 0x76e10000 size 0x1df0000 on this unit (.3102, read with root), the
++	 * exact values op6893_merge_fdt() checks before enabling both nodes.
++	 * Panel per LK cmdline: oplus20615_samsung_ams643ye05 (DSI command mode).
++	 */
++	framebuffer@76e10000 {
++		compatible = "simple-framebuffer";
++		reg = <0 0x76e10000 0 0x9f6000>;
++		width = <1080>;
++		height = <2400>;
++		stride = <4352>;
++		format = "a8r8g8b8";
++		status = "disabled"; /* enabled only after LK reservation check */
++	};
++
++	fbkick {
++		compatible = "op6893,fbkick";
++		op6893,framebuffer = <0x76e10000>;
++		interrupts = <GIC_SPI 262 IRQ_TYPE_LEVEL_HIGH>; /* DSI0: panel TE */
++		status = "disabled";
++	};
++
+ 	/* Kernel log also on the USB ACM console, so a hang leaves a trace on the PC.
+ 	 * tty0 goes last: with ttyGS0 as /dev/console every close by systemd waits
+ 	 * GS_CLOSE_TIMEOUT (15 s) when nobody reads the port on the PC. */
+diff --git a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-nofbkick.dts b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-nofbkick.dts
+new file mode 100644
+index 0000000..f8b2c8c
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-nofbkick.dts
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * OnePlus Nord 2T 21881, diagnostic variant: LK framebuffer as simple-framebuffer but
++ * without the fbkick refresher (driver left unbound), to tell apart
++ * display hangs.
++ */
++#include "mt6893-op6893-21881-boot.dts"
++
++/ {
++	model = "OnePlus Nord 2T (no fbkick)";
++
++	fbkick {
++		compatible = "nord2t,fbkick-unbound";
++	};
++};
+diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
+index 88d2e69..a53ce53 100644
+--- a/arch/arm64/kernel/Makefile
++++ b/arch/arm64/kernel/Makefile
+@@ -106,6 +106,9 @@ op6893-boot-dts := mt6893-op6893-boot.dts
+ ifeq ($(CONFIG_ARM64_OP6893_21881),y)
+ op6893-boot-dts := mt6893-op6893-21881-boot.dts
+ endif
++ifeq ($(CONFIG_ARM64_OP6893_21881_NOFBKICK),y)
++op6893-boot-dts := mt6893-op6893-21881-nofbkick.dts
++endif
+ 
+ ifeq ($(CONFIG_ARM64_OP6893_21651),y)
+ op6893-boot-dts := mt6893-op6893-21651-boot.dts
+diff --git a/arch/arm64/kernel/op6893-fbkick.c b/arch/arm64/kernel/op6893-fbkick.c
+index 3818df0..4724f0d 100644
+--- a/arch/arm64/kernel/op6893-fbkick.c
++++ b/arch/arm64/kernel/op6893-fbkick.c
+@@ -23,6 +23,8 @@
+  * one lock.
+  */
+ #include <linux/backlight.h>
++#include <linux/delay.h>
++#include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/jiffies.h>
+@@ -30,28 +32,53 @@
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/spinlock.h>
+ #include <linux/workqueue.h>
+ 
++#define DISP_OVL0			0x000000
+ #define DISP_OVL0_2L			0x001000
+ #define DISP_DSI0			0x00e000
++#define DISP_OVL1			0x100000
+ #define DISP_OVL1_2L			0x101000
+ #define DISP_MUTEX			0x117000
++#define DISP_RDMA0			0x003000
++#define DISP_RDMA1			0x103000
++#define DISP_POSTMASK0			0x00d000
++#define DISP_POSTMASK1			0x10d000
++#define DISP_DSC0			0x124000
+ #define DISP_SIZE			0x130000
+ 
++#define OVL_INTSTA			0x008
+ #define OVL_EN				0x00c
++#define OVL_RST				0x014
++#define OVL_DATAPATH_CON		0x024
++#define OVL_BGCLR_IN_SEL		BIT(2)
+ #define OVL_SRC_CON			0x02c
+ #define OVL_L0_CON			0x030
+ #define OVL_L0_SIZE			0x038
+ #define OVL_L0_PITCH			0x044
+ #define OVL_L0_ADDR			0xf40
++#define DSI_INTEN			0x008
++#define DSI_INT_TE_RDY			BIT(2)
+ #define DSI_START			0x000
+ #define DSI_INTSTA			0x00c
+ #define DSI_INTSTA_BUSY			BIT(31)
++#define DSI_CON_CTRL			0x010
++#define DSI_RESET			BIT(0)
+ #define DSI_MODE_CTRL			0x014
+ #define DSI_CMDQ_SIZE			0x060
+ #define DSI_CMDQ0			0x200
+ #define DSI_CMDQ_WRITE_MEMORY_START	0x002c3909
+ #define MUTEX0_EN			0x020
++#define MUTEX0_RST			0x028
++#define RDMA_INT_STATUS			0x004
++#define RDMA_GLOBAL_CON			0x010
++#define RDMA_ENGINE_EN			BIT(0)
++#define RDMA_SOFT_RESET			BIT(4)
++#define DSC_EN				BIT(0)
++#define POSTMASK_EN			0x000
++#define POSTMASK_CFG			0x020
++#define POSTMASK_RELAY			BIT(0)
+ 
+ #define DSI_CONFG_LONG_PACKET		0x02
+ #define DSI_DCS_SHORT_WRITE_0		0x05
+@@ -67,9 +94,115 @@
+ #define FBKICK_DEFAULT_BRIGHTNESS	600
+ #define FBKICK_IDLE_TIMEOUT_US		100000
+ 
++/*
++ * Boards whose LK already scans out the console buffer: only repeat the frame
++ * trigger. 21881 leaves the same OVL/DSI register values as 21651.
++ */
++#define FBKICK_LK_LAYOUT	(IS_ENABLED(CONFIG_ARM64_OP6893_21651) || \
++				 IS_ENABLED(CONFIG_ARM64_OP6893_21881))
++
+ #define FBKICK_PERIOD_MS		33
++#define FBKICK_PERIOD_MIN_MS		8
+ #define FBKICK_STUCK_RESTART		30	/* ~1 s of a busy DSI */
+ 
++/* Frame period; a slot is skipped while the previous transfer is running. */
++static unsigned int period_ms = FBKICK_PERIOD_MS;
++module_param(period_ms, uint, 0644);
++
++/*
++ * Send each frame when the panel signals tearing effect (TE, every 16.7 ms on
++ * 21881). The transfer takes 10 ms and the panel starts reading 5.7 ms after
++ * TE, so it always reads behind the write. Without TE the work free-runs.
++ */
++static bool te_sync = true;
++module_param(te_sync, bool, 0644);
++#define FBKICK_TE_LOST_MS		100
++
++/*
++ * Page flipping for simpledrm on 21881: the scanout address only changes here,
++ * between two frames, so a frame is never a mix of two images.
++ */
++bool op6893_fbkick_busy(u32 *front, u32 *pending);
++void op6893_fbkick_flip(u32 addr);
++void op6893_fbkick_release(u32 addr);
++
++static DEFINE_SPINLOCK(flip_lock);
++static u32 flip_front;		/* being scanned out; 0: flipping unsupported */
++static u32 flip_pending;	/* next one, 0 if none */
++static unsigned long flip_count;
++
++/*
++ * The panel keeps its image, so while simpledrm owns the screen nothing is sent
++ * unless it flips: after FBKICK_IDLE_FRAMES the TE interrupt is masked until
++ * the next flip. A frame per second is still sent, to heal a bad transfer.
++ */
++static bool idle_skip = true;
++module_param(idle_skip, bool, 0644);
++#define FBKICK_IDLE_FRAMES	3
++static void __iomem *flip_dsi;	/* TE interrupt in use */
++static bool flip_owned;		/* every change comes as a flip */
++static bool te_masked;
++static unsigned int idle_frames;
++
++static void fbkick_te_unmask(void)
++{
++	lockdep_assert_held(&flip_lock);
++	idle_frames = 0;
++	if (!te_masked)
++		return;
++	te_masked = false;
++	writel(~DSI_INT_TE_RDY, flip_dsi + DSI_INTSTA);	/* an old TE is no use */
++	writel(DSI_INT_TE_RDY, flip_dsi + DSI_INTEN);
++}
++
++/* Returns false if the scanout address cannot be changed. */
++bool op6893_fbkick_busy(u32 *front, u32 *pending)
++{
++	guard(spinlock_irqsave)(&flip_lock);
++	*front = flip_front;
++	*pending = flip_pending;
++	return flip_front;
++}
++EXPORT_SYMBOL_GPL(op6893_fbkick_busy);
++
++/* Show @addr from the next frame on; replaces a flip not yet done. */
++void op6893_fbkick_flip(u32 addr)
++{
++	guard(spinlock_irqsave)(&flip_lock);
++	if (!flip_front)
++		return;
++	flip_pending = addr;
++	flip_owned = true;
++	fbkick_te_unmask();
++}
++EXPORT_SYMBOL_GPL(op6893_fbkick_flip);
++
++/* Back to a buffer that others draw into directly: send every frame again. */
++void op6893_fbkick_release(u32 addr)
++{
++	op6893_fbkick_flip(addr);
++	guard(spinlock_irqsave)(&flip_lock);
++	flip_owned = false;
++}
++EXPORT_SYMBOL_GPL(op6893_fbkick_release);
++
++/* True if this TE needs no frame; masks the interrupt once settled. */
++static bool fbkick_idle(void)
++{
++	guard(spinlock_irqsave)(&flip_lock);
++	if (!flip_dsi || !flip_owned || !READ_ONCE(idle_skip) || flip_pending) {
++		idle_frames = 0;
++		return false;
++	}
++	if (idle_frames < FBKICK_IDLE_FRAMES) {
++		idle_frames++;
++		return false;
++	}
++	te_masked = true;
++	writel(0, flip_dsi + DSI_INTEN);
++	return true;
++}
++
+ struct fbkick {
+ 	void __iomem *base;
+ 	struct device *dev;
+@@ -79,6 +212,9 @@ struct fbkick {
+ 	unsigned int stuck;
+ 	unsigned long frames;
+ 	unsigned long restarts;
++	unsigned long next;		/* jiffies of the next slot */
++	unsigned long last_te;		/* jiffies */
++	unsigned long te_frames;
+ };
+ 
+ static void fbkick_send(struct fbkick *k, bool restart)
+@@ -96,6 +232,19 @@ static void fbkick_send(struct fbkick *k, bool restart)
+ 	writel(1, dsi + DSI_START);
+ }
+ 
++/* DSI idle, so nothing is reading the old buffer. */
++static void fbkick_latch_flip(struct fbkick *k)
++{
++	guard(spinlock_irqsave)(&flip_lock);
++	if (!flip_pending)
++		return;
++	writel(flip_pending, k->base + DISP_OVL0_2L + OVL_L0_ADDR);
++	writel(flip_pending + 540 * 4, k->base + DISP_OVL1_2L + OVL_L0_ADDR);
++	flip_front = flip_pending;
++	flip_pending = 0;
++	flip_count++;
++}
++
+ static int fbkick_wait_idle(struct fbkick *k)
+ {
+ 	u32 sta;
+@@ -179,29 +328,163 @@ static const struct backlight_ops fbkick_bl_ops = {
+ 	.update_status = fbkick_update_status,
+ };
+ 
+-static void fbkick_work(struct work_struct *work)
++/*
++ * 21881: a stalled frame leaves the layers waiting for a block further down,
++ * so restarting only the DSI stalls again. Reset every stage with state, as
++ * the vendor driver does when it stops the path, and keep LK's settings.
++ */
++static void fbkick_recover(struct fbkick *k)
+ {
+-	struct fbkick *k = container_of(to_delayed_work(work), struct fbkick,
+-					work);
++	static const u32 ovl[] = {
++		DISP_OVL0_2L, DISP_OVL1_2L, DISP_OVL0, DISP_OVL1,
++	};
++	static const u32 rdma[] = { DISP_RDMA0, DISP_RDMA1 };
++	static const u32 dump[] = {
++		DISP_OVL0_2L, DISP_OVL1_2L, DISP_OVL0, DISP_OVL1, DISP_RDMA0,
++		DISP_RDMA1, DISP_DSC0, DISP_DSI0, DISP_MUTEX,
++	};
++	void __iomem *dsi = k->base + DISP_DSI0;
++	void __iomem *dsc = k->base + DISP_DSC0;
++	void __iomem *mutex = k->base + DISP_MUTEX;
++	u32 rdma_con[ARRAY_SIZE(rdma)], dsc_con, con;
++	int i;
++
++	lockdep_assert_held(&k->lock);
++
++	/* Which block stalled; the first few times are enough. */
++	for (i = 0; k->restarts < 3 && i < ARRAY_SIZE(dump); i++) {
++		void __iomem *b = k->base + dump[i];
++
++		dev_warn(k->dev,
++			 "stall %06x: %08x %08x %08x %08x %08x | %08x %08x | %08x %08x\n",
++			 dump[i], readl(b), readl(b + 0x4), readl(b + 0x8),
++			 readl(b + 0xc), readl(b + 0x10), readl(b + 0xf0),
++			 readl(b + 0xf4), readl(b + 0x240), readl(b + 0x244));
++	}
+ 
+-	mutex_lock(&k->lock);
+-	if (k->display_off) {
+-		/* Nothing to show; keep the DSI free while the panel is off. */
+-	} else if (readl(k->base + DISP_DSI0 + DSI_INTSTA) & DSI_INTSTA_BUSY) {
++	writel(0, dsi + DSI_START);
++	writel(0, mutex + MUTEX0_EN);
++
++	for (i = 0; i < ARRAY_SIZE(ovl); i++) {
++		writel(0, k->base + ovl[i] + OVL_EN);
++		writel(1, k->base + ovl[i] + OVL_RST);
++	}
++	for (i = 0; i < ARRAY_SIZE(rdma); i++) {
++		rdma_con[i] = readl(k->base + rdma[i] + RDMA_GLOBAL_CON);
++		writel(RDMA_SOFT_RESET, k->base + rdma[i] + RDMA_GLOBAL_CON);
++	}
++	dsc_con = readl(dsc);
++	writel(dsc_con & ~DSC_EN, dsc);
++	con = readl(dsi + DSI_CON_CTRL);
++	writel(con | DSI_RESET, dsi + DSI_CON_CTRL);
++	writel(1, mutex + MUTEX0_RST);
++	udelay(50);
++
++	writel(0, mutex + MUTEX0_RST);
++	writel(con & ~DSI_RESET, dsi + DSI_CON_CTRL);
++	writel(dsc_con | DSC_EN, dsc);
++	for (i = 0; i < ARRAY_SIZE(rdma); i++) {
++		writel(0, k->base + rdma[i] + RDMA_GLOBAL_CON);
++		writel(0, k->base + rdma[i] + RDMA_INT_STATUS);
++		writel(rdma_con[i] | RDMA_ENGINE_EN,
++		       k->base + rdma[i] + RDMA_GLOBAL_CON);
++	}
++	for (i = 0; i < ARRAY_SIZE(ovl); i++) {
++		writel(0, k->base + ovl[i] + OVL_INTSTA);
++		writel(0, k->base + ovl[i] + OVL_RST);
++		writel(1, k->base + ovl[i] + OVL_EN);
++	}
++	k->restarts++;
++}
++
++static bool fbkick_frame(struct fbkick *k)
++{
++	lockdep_assert_held(&k->lock);
++
++	/* Nothing to show; keep the DSI free while the panel is off. */
++	if (k->display_off)
++		return false;
++	if (readl(k->base + DISP_DSI0 + DSI_INTSTA) & DSI_INTSTA_BUSY) {
+ 		/* A frame that never finishes freezes the panel; drop it. */
+-		if (++k->stuck % FBKICK_STUCK_RESTART == 0 &&
+-		    !IS_ENABLED(CONFIG_ARM64_OP6893_21651)) {
++		if (++k->stuck % FBKICK_STUCK_RESTART)
++			return false;
++		if (IS_ENABLED(CONFIG_ARM64_OP6893_21881)) {
++			fbkick_recover(k);
++			fbkick_latch_flip(k);
++			fbkick_send(k, true);
++		} else if (!FBKICK_LK_LAYOUT) {
+ 			fbkick_send(k, true);
+ 			k->restarts++;
+ 		}
+-	} else {
+-		k->stuck = 0;
+-		fbkick_send(k, false);
+-		k->frames++;
++		return false;
++	}
++	k->stuck = 0;
++	fbkick_latch_flip(k);
++	fbkick_send(k, false);
++	k->frames++;
++	return true;
++}
++
++static irqreturn_t fbkick_te_irq(int irq, void *data)
++{
++	struct fbkick *k = data;
++	void __iomem *sta = k->base + DISP_DSI0 + DSI_INTSTA;
++
++	if (!(readl(sta) & DSI_INT_TE_RDY))
++		return IRQ_NONE;
++	writel(~DSI_INT_TE_RDY, sta);	/* write 0 to clear */
++	return READ_ONCE(te_sync) ? IRQ_WAKE_THREAD : IRQ_HANDLED;
++}
++
++static irqreturn_t fbkick_te_thread(int irq, void *data)
++{
++	struct fbkick *k = data;
++
++	guard(mutex)(&k->lock);
++	WRITE_ONCE(k->last_te, jiffies);
++	if ((k->stuck || !fbkick_idle()) && fbkick_frame(k))
++		k->te_frames++;
++	return IRQ_HANDLED;
++}
++
++static void fbkick_work(struct work_struct *work)
++{
++	struct fbkick *k = container_of(to_delayed_work(work), struct fbkick,
++					work);
++	unsigned long lost = msecs_to_jiffies(FBKICK_TE_LOST_MS);
++	bool masked;
++
++	scoped_guard(spinlock_irqsave, &flip_lock) {
++		masked = te_masked;
++		if (masked) {
++			WRITE_ONCE(k->last_te, jiffies);
++			fbkick_te_unmask();
++			idle_frames = FBKICK_IDLE_FRAMES - 1; /* one frame */
++		}
++	}
++	if (masked) {
++		k->next = jiffies + HZ;
++		schedule_delayed_work(&k->work, HZ);
++		return;
++	}
++
++	if (READ_ONCE(te_sync) &&
++	    time_before(jiffies, READ_ONCE(k->last_te) + lost)) {
++		k->next = jiffies + lost;
++		schedule_delayed_work(&k->work, lost);
++		return;
+ 	}
++
++	mutex_lock(&k->lock);
++	fbkick_frame(k);
+ 	mutex_unlock(&k->lock);
+ 
+-	schedule_delayed_work(&k->work, msecs_to_jiffies(FBKICK_PERIOD_MS));
++	/* Absolute slots, so timer and work latency do not add up. */
++	k->next += msecs_to_jiffies(max(READ_ONCE(period_ms),
++					FBKICK_PERIOD_MIN_MS));
++	if (time_before(k->next, jiffies))
++		k->next = jiffies;
++	schedule_delayed_work(&k->work, k->next - jiffies);
+ }
+ 
+ static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
+@@ -209,8 +492,9 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
+ {
+ 	struct fbkick *k = dev_get_drvdata(dev);
+ 
+-	return sysfs_emit(buf, "frames %lu restarts %lu stuck %u\n",
+-			  k->frames, k->restarts, k->stuck);
++	return sysfs_emit(buf, "frames %lu restarts %lu stuck %u flips %lu te %lu\n",
++			  k->frames, k->restarts, k->stuck, flip_count,
++			  k->te_frames);
+ }
+ static DEVICE_ATTR_RO(stats);
+ 
+@@ -222,6 +506,47 @@ static bool fbkick_21651_layer_matches(void __iomem *ovl)
+ 	       readl(ovl + OVL_L0_PITCH) == 4352;
+ }
+ 
++/*
++ * LK leaves its text layer ("Orange State ...") as layer 1 of the full OVLs,
++ * blended over the console buffer that comes from the 2L ones. Drop it, but
++ * only when it is exactly that: the sole layer, with the 2L output below.
++ */
++static void fbkick_drop_lk_text(struct fbkick *k)
++{
++	void __iomem *ovl[] = { k->base + DISP_OVL0, k->base + DISP_OVL1 };
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(ovl); i++)
++		if (readl(ovl[i] + OVL_SRC_CON) != BIT(1) ||
++		    !(readl(ovl[i] + OVL_DATAPATH_CON) & OVL_BGCLR_IN_SEL))
++			return;
++	for (i = 0; i < ARRAY_SIZE(ovl); i++)
++		writel(0, ovl[i] + OVL_SRC_CON);
++	dev_info(k->dev, "LK text layer disabled\n");
++}
++
++/*
++ * LK leaves the rounded-corner blocks fetching their mask from memory that it
++ * does not reserve. Once Linux reuses those pages they read garbage, and some
++ * of it stalls the whole path until reboot. Pass the pixels through instead.
++ */
++static void fbkick_bypass_postmask(struct fbkick *k)
++{
++	static const u32 pm[] = { DISP_POSTMASK0, DISP_POSTMASK1 };
++	int i;
++
++	if (fbkick_wait_idle(k))
++		dev_warn(k->dev, "DSI busy, bypassing the corner mask anyway\n");
++	for (i = 0; i < ARRAY_SIZE(pm); i++) {
++		void __iomem *b = k->base + pm[i];
++
++		writel(readl(b + POSTMASK_CFG) | POSTMASK_RELAY, b + POSTMASK_CFG);
++		writel(0, b + POSTMASK_EN);
++		udelay(50);
++		writel(1, b + POSTMASK_EN);
++	}
++}
++
+ static int fbkick_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -235,7 +560,7 @@ static int fbkick_probe(struct platform_device *pdev)
+ 	struct fbkick *k;
+ 	u32 fb, l0, r0;
+ 	u8 ctl = DCS_CONTROL_NORMAL;
+-	int ret;
++	int ret, irq;
+ 
+ 	if (of_property_read_u32(dev->of_node, "op6893,framebuffer", &fb))
+ 		return dev_err_probe(dev, -EINVAL, "missing op6893,framebuffer\n");
+@@ -266,7 +591,7 @@ static int fbkick_probe(struct platform_device *pdev)
+ 	if (r0 < l0 || r0 - l0 >= SZ_16K)
+ 		return dev_err_probe(dev, -ENODEV,
+ 				     "unexpected OVL layout %08x/%08x\n", l0, r0);
+-	if (IS_ENABLED(CONFIG_ARM64_OP6893_21651)) {
++	if (FBKICK_LK_LAYOUT) {
+ 		/* Use the active buffer in place; do not reprogram the layers. */
+ 		if (l0 != fb || r0 - l0 != 540 * 4 ||
+ 		    !fbkick_21651_layer_matches(k->base + DISP_OVL0_2L) ||
+@@ -284,27 +609,56 @@ static int fbkick_probe(struct platform_device *pdev)
+ 		return ret;
+ 	platform_set_drvdata(pdev, k);
+ 
++	if (IS_ENABLED(CONFIG_ARM64_OP6893_21881)) {
++		fbkick_drop_lk_text(k);
++		fbkick_bypass_postmask(k);
++	}
++
+ 	if (IS_ENABLED(CONFIG_ARM64_OP6893_21651))
+ 		goto refresh;
+ 
+-	/* Normal (non-HBM) brightness range before the first level is set. */
+-	mutex_lock(&k->lock);
+-	fbkick_dcs(k, DCS_WRITE_CONTROL, &ctl, 1);
+-	mutex_unlock(&k->lock);
++	/*
++	 * Normal (non-HBM) brightness range before the first level is set.
++	 * 21881 keeps what LK set: no DCS is sent until user space asks for it.
++	 */
++	if (!FBKICK_LK_LAYOUT) {
++		mutex_lock(&k->lock);
++		fbkick_dcs(k, DCS_WRITE_CONTROL, &ctl, 1);
++		mutex_unlock(&k->lock);
++	}
+ 
+ 	bl = devm_backlight_device_register(dev, "panel", dev, k,
+ 					    &fbkick_bl_ops, &props);
+ 	if (IS_ERR(bl))
+ 		return dev_err_probe(dev, PTR_ERR(bl), "backlight\n");
+-	backlight_update_status(bl);
++	if (!FBKICK_LK_LAYOUT)
++		backlight_update_status(bl);
+ 
+ refresh:
+ 	ret = device_create_file(dev, &dev_attr_stats);
+ 	if (ret)
+ 		return ret;
+ 	INIT_DELAYED_WORK(&k->work, fbkick_work);
++	k->next = jiffies;
++	k->last_te = jiffies - HZ;
+ 	schedule_delayed_work(&k->work, 0);
+ 
++	irq = platform_get_irq_optional(pdev, 0);
++	if (irq > 0) {
++		writel(0, k->base + DISP_DSI0 + DSI_INTEN);
++		ret = devm_request_threaded_irq(dev, irq, fbkick_te_irq,
++						fbkick_te_thread, IRQF_ONESHOT,
++						"op6893-te", k);
++		if (ret)
++			dev_warn(dev, "no TE interrupt (%d), free-running\n", ret);
++		else {
++			writel(DSI_INT_TE_RDY, k->base + DISP_DSI0 + DSI_INTEN);
++			flip_dsi = k->base + DISP_DSI0;
++		}
++	}
++	if (IS_ENABLED(CONFIG_ARM64_OP6893_21881))
++		flip_front = fb;
++
+ 	dev_info(dev, "refreshing panel from %08x (LK had %08x)\n", fb, l0);
+ 
+ 	return 0;
+diff --git a/arch/arm64/kernel/op6893-fdt.c b/arch/arm64/kernel/op6893-fdt.c
+index 827a6a7..009606b 100644
+--- a/arch/arm64/kernel/op6893-fdt.c
++++ b/arch/arm64/kernel/op6893-fdt.c
+@@ -126,7 +126,8 @@ static int __init copy_ccci_header(void *dst, const void *board, const void *lk)
+ 
+ static int __init enable_21651_display(void *dst)
+ {
+-#if defined(CONFIG_ARM64_OP6893_21651) && defined(CONFIG_ARM64_OP6893_FBKICK)
++#if (defined(CONFIG_ARM64_OP6893_21651) || defined(CONFIG_ARM64_OP6893_21881)) && \
++	defined(CONFIG_ARM64_OP6893_FBKICK)
+ 	static const char * const paths[] = { "/framebuffer@76e10000", "/fbkick" };
+ 	const void *reg;
+ 	int node, len, i, ret;

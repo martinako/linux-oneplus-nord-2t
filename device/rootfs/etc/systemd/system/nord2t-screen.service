@@ -1,0 +1,10 @@
+[Unit]
+Description=Nord 2T: power button, screen off and suspend
+
+[Service]
+ExecStart=/usr/local/sbin/nord2t-screen
+ExecStopPost=/bin/sh -c 'echo 0 > /sys/class/backlight/panel/bl_power'
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# USB gadget: network (ECM) and serial console (ACM).
+G=/sys/kernel/config/usb_gadget/nord2t
+mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+[ -d $G ] && exit 0
+mkdir -p $G/strings/0x409 $G/configs/c.1/strings/0x409
+echo 0x1d6b > $G/idVendor; echo 0x0104 > $G/idProduct
+echo NORD2T-LINUX > $G/strings/0x409/serialnumber
+echo nord2t > $G/strings/0x409/manufacturer
+echo "Nord 2T Linux" > $G/strings/0x409/product
+echo "ecm+acm" > $G/configs/c.1/strings/0x409/configuration
+mkdir -p $G/functions/ecm.usb0 $G/functions/acm.gs0
+# Made-up addresses, the same on every phone: install/4-flash.sh finds the interface by the second one.
+echo 02:4e:32:54:00:01 > $G/functions/ecm.usb0/dev_addr
+echo 02:4e:32:54:00:02 > $G/functions/ecm.usb0/host_addr
+ln -s $G/functions/ecm.usb0 $G/configs/c.1/
+ln -s $G/functions/acm.gs0 $G/configs/c.1/
+ls /sys/class/udc | head -1 > $G/UDC
