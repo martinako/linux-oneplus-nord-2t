@@ -1,0 +1,80 @@
+From 78c372d4e7d3b8831dfc73a0972721afa3fd26b3 Mon Sep 17 00:00:00 2001
+From: martinako <martinako@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:37:11 +0100
+Subject: [PATCH 11/13] arm64: dts: op6893-21881: CPU capacity and throttling
+
+For the nord2t_cpu cpufreq module.
+
+Signed-off-by: martinako <martinako@users.noreply.github.com>
+---
+ .../dts/mediatek/mt6893-op6893-21881-boot.dts | 57 +++++++++++++++++++
+ 1 file changed, 57 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+index f99148734..ae259c3cc 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+@@ -321,3 +321,60 @@ speaker-codecs {
+ 		};
+ 	};
+ };
++
++/*
++ * Relative capacity (values of mt8192: A55 530, A76 1024) and throttling
++ * of the big cores, driven by the nord2t_cpu cpufreq module.
++ */
++&cpu0 {
++	capacity-dmips-mhz = <530>;
++};
++
++&cpu1 {
++	capacity-dmips-mhz = <530>;
++};
++
++&cpu2 {
++	capacity-dmips-mhz = <530>;
++};
++
++&cpu3 {
++	capacity-dmips-mhz = <530>;
++};
++
++&cpu4 {
++	capacity-dmips-mhz = <1024>;
++	#cooling-cells = <2>;
++};
++
++&cpu5 {
++	capacity-dmips-mhz = <1024>;
++	#cooling-cells = <2>;
++};
++
++&cpu6 {
++	capacity-dmips-mhz = <1024>;
++	#cooling-cells = <2>;
++};
++
++&cpu7 {
++	capacity-dmips-mhz = <1024>;
++	#cooling-cells = <2>;
++};
++
++&{/thermal-zones/cpu-big-thermal} {
++	trips {
++		cpu_big_throttle: trip-throttle {
++			temperature = <72000>;
++			hysteresis = <3000>;
++			type = "passive";
++		};
++	};
++
++	cooling-maps {
++		map0 {
++			trip = <&cpu_big_throttle>;
++			cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++		};
++	};
++};
+-- 
+2.43.0
+

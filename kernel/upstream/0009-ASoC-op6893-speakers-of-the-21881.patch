@@ -1,0 +1,559 @@
+From 36dee42215b51a6b776efd86d19dde6eccb8006f Mon Sep 17 00:00:00 2001
+From: martinako <martinako@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:37:10 +0100
+Subject: [PATCH 09/13] ASoC: op6893: speakers of the 21881
+
+Audio clocks on top of the bootloader's clock tree, and two Awinic AW882xx
+amplifiers. The amplifier driver itself is fetched by fetch-aw882xx.sh.
+
+Signed-off-by: martinako <martinako@users.noreply.github.com>
+---
+ .../dts/mediatek/mt6893-op6893-21881-boot.dts | 162 +++++++++++++
+ drivers/clk/mediatek/Kconfig                  |   7 +
+ drivers/clk/mediatek/Makefile                 |   1 +
+ drivers/clk/mediatek/clk-op6893-audio.c       | 217 ++++++++++++++++++
+ include/dt-bindings/clock/op6893-audio-clk.h  |  42 ++++
+ sound/soc/codecs/Kconfig                      |   7 +
+ sound/soc/codecs/Makefile                     |   1 +
+ sound/soc/codecs/aw882xx/Makefile             |   4 +
+ sound/soc/mediatek/mt8192/mt6893-mt6359.c     |   4 +
+ 9 files changed, 445 insertions(+)
+ create mode 100644 drivers/clk/mediatek/clk-op6893-audio.c
+ create mode 100644 include/dt-bindings/clock/op6893-audio-clk.h
+ create mode 100644 sound/soc/codecs/aw882xx/Makefile
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+index d44cda54c..8e4bf33a8 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+@@ -12,6 +12,7 @@
+  *  - LK cmdline panel: oplus20615_samsung_ams643ye05 (same panel as 20615).
+  */
+ #include "mt6893-op6893-boot.dts"
++#include <dt-bindings/clock/op6893-audio-clk.h>
+ 
+ / {
+ 	model = "OnePlus Nord 2T";
+@@ -151,3 +152,164 @@ reboot-mode {
+ 		mode-bootloader = <3>;
+ 	};
+ };
++
++/*
++ * Speakers. AFE I2S3 (GPIO 32, 33, 35) into two Awinic amplifiers, chip ID
++ * 0x1852, on the stock i2c8 pins (SCL 122, SDA 123; bit-banged, as the other
++ * buses here). Addresses, reset GPIOs, channels and pins: stock .3102 DTBO
++ * entry 7. Needs the stock tuning file aw882xx_acf.bin (odm/firmware).
++ */
++&apmixedsys {
++	compatible = "mediatek,mt6893-apmixedsys", "syscon";
++};
++
++&spm {
++	power-domain@MT6893_POWER_DOMAIN_AUDIO {
++		reg = <MT6893_POWER_DOMAIN_AUDIO>;
++		clocks = <&audio_clk OP_AUD_INTBUS_SEL>, <&audio_clk OP_AUD_INFRA_26M>,
++			 <&audio_clk OP_AUD_INFRA>;
++		clock-names = "audio", "audio1", "audio2";
++		mediatek,infracfg = <&ufs_infracfg>;
++		#power-domain-cells = <0>;
++	};
++};
++
++&pio {
++	i2s3_off_pins: i2s3-off-pins {
++		pins {
++			pinmux = <0x2000>, <0x2100>, <0x2300>;
++			input-enable;
++			bias-pull-down;
++		};
++	};
++
++	i2s3_on_pins: i2s3-on-pins {
++		pins {
++			pinmux = <0x2001>, <0x2101>, <0x2301>;
++			input-schmitt-enable;
++			bias-disable;
++		};
++	};
++};
++
++&{/soc} {
++	audio_clk: audio-clock-controller@1000c000 {
++		compatible = "realme,op6893-audio-clk";
++		reg = <0 0x1000c000 0 0x1000>;
++		#clock-cells = <1>;
++		mediatek,topckgen = <&topckgen>;
++		mediatek,infracfg = <&ufs_infracfg>;
++	};
++
++	audsys: syscon@11210000 {
++		compatible = "mediatek,mt6893-audsys", "syscon";
++		reg = <0 0x11210000 0 0x2000>;
++		#clock-cells = <1>;
++
++		afe: audio-controller {
++			compatible = "mediatek,mt6893-audio";
++			interrupts = <GIC_SPI 202 IRQ_TYPE_LEVEL_HIGH>;
++			power-domains = <&spm MT6893_POWER_DOMAIN_AUDIO>;
++			mediatek,apmixedsys = <&apmixedsys>;
++			mediatek,infracfg = <&ufs_infracfg>;
++			mediatek,topckgen = <&topckgen>;
++			/* audsys IDs: CLK_AUD_* in mediatek,mt6893-clk.h (clashes with mt6893-clk.h) */
++			clocks = <&audsys 0>, <&audsys 7>,
++				 <&audsys 8>, <&audsys 6>,
++				 <&audsys 21>, <&audsys 1>,
++				 <&audsys 2>, <&audsys 4>,
++				 <&audsys 3>, <&audsys 5>,
++				 <&audsys 9>, <&audsys 10>,
++				 <&audsys 18>, <&audsys 19>,
++				 <&audsys 20>, <&audsys 22>,
++				 <&audsys 23>, <&audsys 24>,
++				 <&audsys 25>, <&audsys 26>,
++				 <&audio_clk OP_AUD_INFRA>, <&audio_clk OP_AUD_INFRA_26M>,
++				 <&audio_clk OP_AUD_AUDIO_SEL>, <&audio_clk OP_AUD_INTBUS_SEL>,
++				 <&audio_clk OP_AUD_MAINPLL_D4_D4>,
++				 <&audio_clk OP_AUD_1_SEL>, <&audio_clk OP_AUD_APLL1>,
++				 <&audio_clk OP_AUD_2_SEL>, <&audio_clk OP_AUD_APLL2>,
++				 <&audio_clk OP_AUD_ENGEN1_SEL>, <&audio_clk OP_AUD_APLL1_D4>,
++				 <&audio_clk OP_AUD_ENGEN2_SEL>, <&audio_clk OP_AUD_APLL2_D4>,
++				 <&audio_clk 20>, <&audio_clk 21>, <&audio_clk 22>, <&audio_clk 23>,
++				 <&audio_clk 24>, <&audio_clk 25>, <&audio_clk 26>, <&audio_clk 27>,
++				 <&audio_clk 28>, <&audio_clk 29>,
++				 <&audio_clk OP_AUD_DIV0>, <&audio_clk OP_AUD_DIV1>,
++				 <&audio_clk OP_AUD_DIV2>, <&audio_clk OP_AUD_DIV3>,
++				 <&audio_clk OP_AUD_DIV4>, <&audio_clk OP_AUD_DIVB>,
++				 <&audio_clk OP_AUD_DIV5>, <&audio_clk OP_AUD_DIV6>,
++				 <&audio_clk OP_AUD_DIV7>, <&audio_clk OP_AUD_DIV8>,
++				 <&audio_clk OP_AUD_DIV9>, <&audio_clk OP_AUD_AUDIO_H_SEL>,
++				 <&clk26m>;
++			clock-names = "aud_afe_clk", "aud_dac_clk", "aud_dac_predis_clk",
++				      "aud_adc_clk", "aud_adda6_adc_clk", "aud_apll22m_clk",
++				      "aud_apll24m_clk", "aud_apll1_tuner_clk",
++				      "aud_apll2_tuner_clk", "aud_tdm_clk", "aud_tml_clk",
++				      "aud_nle", "aud_dac_hires_clk", "aud_adc_hires_clk",
++				      "aud_adc_hires_tml", "aud_adda6_adc_hires_clk",
++				      "aud_3rd_dac_clk", "aud_3rd_dac_predis_clk",
++				      "aud_3rd_dac_tml", "aud_3rd_dac_hires_clk",
++				      "aud_infra_clk", "aud_infra_26m_clk", "top_mux_audio",
++				      "top_mux_audio_int", "top_mainpll_d4_d4", "top_mux_aud_1",
++				      "top_apll1_ck", "top_mux_aud_2", "top_apll2_ck",
++				      "top_mux_aud_eng1", "top_apll1_d4", "top_mux_aud_eng2",
++				      "top_apll2_d4", "top_i2s0_m_sel", "top_i2s1_m_sel",
++				      "top_i2s2_m_sel", "top_i2s3_m_sel", "top_i2s4_m_sel",
++				      "top_i2s5_m_sel", "top_i2s6_m_sel", "top_i2s7_m_sel",
++				      "top_i2s8_m_sel", "top_i2s9_m_sel", "top_apll12_div0",
++				      "top_apll12_div1", "top_apll12_div2", "top_apll12_div3",
++				      "top_apll12_div4", "top_apll12_divb", "top_apll12_div5",
++				      "top_apll12_div6", "top_apll12_div7", "top_apll12_div8",
++				      "top_apll12_div9", "top_mux_audio_h", "top_clk26m_clk";
++		};
++	};
++};
++
++/ {
++	i2c-speaker {
++		compatible = "i2c-gpio";
++		sda-gpios = <&pio 123 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		scl-gpios = <&pio 122 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		i2c-gpio,delay-us = <2>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		speaker_l: amplifier@37 {
++			compatible = "awinic,aw882xx_smartpa";
++			reg = <0x37>;
++			#sound-dai-cells = <0>;
++			reset-gpio = <&pio 148 GPIO_ACTIVE_HIGH>;
++			sound-channel = <0>;
++			dc-flag = <0>;
++			sync-flag = <0>;
++			aw-re-min = <5000>;
++			aw-re-max = <8000>;
++		};
++
++		speaker_r: amplifier@34 {
++			compatible = "awinic,aw882xx_smartpa";
++			reg = <0x34>;
++			#sound-dai-cells = <0>;
++			reset-gpio = <&pio 111 GPIO_ACTIVE_HIGH>;
++			sound-channel = <1>;
++			dc-flag = <0>;
++			sync-flag = <0>;
++			aw-re-min = <5000>;
++			aw-re-max = <8000>;
++		};
++	};
++
++	sound {
++		compatible = "mediatek,mt6893-mt6359";
++		model = "Nord 2T";
++		mediatek,platform = <&afe>;
++		pinctrl-names = "default", "aud_gpio_i2s3_off", "aud_gpio_i2s3_on";
++		pinctrl-0 = <&i2s3_off_pins>;
++		pinctrl-1 = <&i2s3_off_pins>;
++		pinctrl-2 = <&i2s3_on_pins>;
++
++		speaker-codecs {
++			sound-dai = <&speaker_l>, <&speaker_r>;
++		};
++	};
++};
+diff --git a/drivers/clk/mediatek/Kconfig b/drivers/clk/mediatek/Kconfig
+index 6b32f5bd7..6d7a5aec0 100644
+--- a/drivers/clk/mediatek/Kconfig
++++ b/drivers/clk/mediatek/Kconfig
+@@ -393,6 +393,13 @@ config COMMON_CLK_MT6893_PMIF
+ 	  clock or power-management support.
+ 
+ 
++config COMMON_CLK_OP6893_AUDIO
++	bool "MT6893 op6893 audio clocks"
++	depends on COMMON_CLK_MT6893_PMIF
++	help
++	  APLL1/2, audio muxes, dividers and gates on top of the clock tree
++	  inherited from LK.
++
+ config COMMON_CLK_MT6893_SCP_BOOTSTRAP
+ 	bool "Experimental MT6893 op6893 SCP bootstrap clock hold"
+ 	depends on COMMON_CLK_MT6893_PMIF
+diff --git a/drivers/clk/mediatek/Makefile b/drivers/clk/mediatek/Makefile
+index 4f2f81a7d..cdc226df8 100644
+--- a/drivers/clk/mediatek/Makefile
++++ b/drivers/clk/mediatek/Makefile
+@@ -185,5 +185,6 @@ obj-$(CONFIG_COMMON_CLK_MT8516) += clk-mt8516-apmixedsys.o clk-mt8516.o
+ obj-$(CONFIG_COMMON_CLK_MT8516_AUDSYS) += clk-mt8516-aud.o
+ obj-$(CONFIG_COMMON_CLK_MT6893_PG) += clk-mt6893-pg.o
+ 
++obj-$(CONFIG_COMMON_CLK_OP6893_AUDIO) += clk-op6893-audio.o clk-mt6893-afe.o
+ obj-$(CONFIG_COMMON_CLK_MT6893_PMIF) += clk-mt6893-pmif.o
+ obj-$(CONFIG_COMMON_CLK_MT6893_MAINPLL) += clk-mt6893-mainpll.o
+diff --git a/drivers/clk/mediatek/clk-op6893-audio.c b/drivers/clk/mediatek/clk-op6893-audio.c
+new file mode 100644
+index 000000000..3d2a1d89a
+--- /dev/null
++++ b/drivers/clk/mediatek/clk-op6893-audio.c
+@@ -0,0 +1,217 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Audio-only clock subset for op6893 boards (tested on OnePlus Nord 2T 21881).
++ *
++ * The op6893 bring-up keeps the LK clock tree and only models what it needs
++ * (clk-mt6893-pmif.c). This adds APLL1/2, the audio muxes and dividers and the
++ * two infracfg audio gates, and nothing else. Register data is copied from
++ * clk-mt6893-{apmixedsys,topckgen,infra_ao}.c, which cannot be enabled here.
++ */
++#include <linux/clk-provider.h>
++#include <linux/kernel.h>
++#include <linux/moduleparam.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/platform_device.h>
++
++#include "clk-gate.h"
++#include "clk-mtk.h"
++#include "clk-mux.h"
++#include "clk-pll.h"
++
++#include <dt-bindings/clock/op6893-audio-clk.h>
++
++static DEFINE_SPINLOCK(op6893_audio_lock);
++
++#define APLL(_id, _name, _reg, _pwr, _pd, _tuner, _tuner_bit, _pcw) {	\
++		.id = _id, .name = _name, .reg = _reg, .pwr_reg = _pwr,	\
++		.rst_bar_mask = BIT(0), .fmax = 3800UL * MHZ,		\
++		.fmin = 1500UL * MHZ, .pcwbits = 32, .pcwibits = 8,	\
++		.pd_reg = _pd, .pd_shift = 24, .tuner_reg = _tuner,	\
++		.tuner_en_reg = 0x00c, .tuner_en_bit = _tuner_bit,	\
++		.pcw_reg = _pcw,					\
++	}
++
++static const struct mtk_pll_data plls[] = {
++	APLL(OP_AUD_APLL1, "apll1", 0x318, 0x328, 0x31c, 0x040, 0, 0x320),
++	APLL(OP_AUD_APLL2, "apll2", 0x32c, 0x33c, 0x330, 0x044, 5, 0x334),
++};
++
++static const struct mtk_fixed_factor factors[] = {
++	/* MAINPLL is read-only here: never propagate a rate request to it. */
++	FACTOR_FLAGS(OP_AUD_MAINPLL_D4_D4, "mainpll_d4_d4", "mt6893_mainpll", 1, 16, 0),
++	FACTOR_FLAGS(OP_AUD_MAINPLL_D7_D4, "mainpll_d7_d4", "mt6893_mainpll", 1, 28, 0),
++	FACTOR_FLAGS(OP_AUD_MAINPLL_D5_D8, "mainpll_d5_d8", "mt6893_mainpll", 1, 40, 0),
++	FACTOR_FLAGS(OP_AUD_MAINPLL_D7_D8, "mainpll_d7_d8", "mt6893_mainpll", 1, 56, 0),
++	FACTOR_FLAGS(OP_AUD_MAINPLL_D4_D16, "mainpll_d4_d16", "mt6893_mainpll", 1, 64, 0),
++	FACTOR(OP_AUD_APLL1_D2, "apll1_d2", "apll1", 1, 2),
++	FACTOR(OP_AUD_APLL1_D4, "apll1_d4", "apll1", 1, 4),
++	FACTOR(OP_AUD_APLL1_D8, "apll1_d8", "apll1", 1, 8),
++	FACTOR(OP_AUD_APLL2_D2, "apll2_d2", "apll2", 1, 2),
++	FACTOR(OP_AUD_APLL2_D4, "apll2_d4", "apll2", 1, 4),
++	FACTOR(OP_AUD_APLL2_D8, "apll2_d8", "apll2", 1, 8),
++};
++
++static const char * const audio_parents[] = {
++	"clk26m", "mainpll_d5_d8", "mainpll_d7_d8", "mainpll_d4_d16"
++};
++static const char * const aud_intbus_parents[] = {
++	"clk26m", "mainpll_d4_d4", "mainpll_d7_d4"
++};
++static const char * const aud_engen1_parents[] = {
++	"clk26m", "apll1_d2", "apll1_d4", "apll1_d8"
++};
++static const char * const aud_engen2_parents[] = {
++	"clk26m", "apll2_d2", "apll2_d4", "apll2_d8"
++};
++static const char * const aud_1_parents[] = { "clk26m", "apll1" };
++static const char * const aud_2_parents[] = { "clk26m", "apll2" };
++static const char * const audio_h_parents[] = {
++	"clk26m", "univpll_d7", "apll1", "apll2"
++};
++static const char * const mck_parents[] = { "aud_1_sel", "aud_2_sel" };
++
++static const struct mtk_mux muxes[] = {
++	MUX_GATE_CLR_SET_UPD(OP_AUD_AUDIO_SEL, "audio_sel", audio_parents,
++			     0x080, 0x084, 0x088, 24, 2, 31, 0x08, 0),
++	MUX_GATE_CLR_SET_UPD(OP_AUD_INTBUS_SEL, "aud_intbus_sel", aud_intbus_parents,
++			     0x090, 0x094, 0x098, 0, 2, 7, 0x08, 1),
++	MUX_GATE_CLR_SET_UPD(OP_AUD_ENGEN1_SEL, "aud_engen1_sel", aud_engen1_parents,
++			     0x0c0, 0x0c4, 0x0c8, 24, 2, 31, 0x08, 16),
++	MUX_GATE_CLR_SET_UPD(OP_AUD_ENGEN2_SEL, "aud_engen2_sel", aud_engen2_parents,
++			     0x0d0, 0x0d4, 0x0d8, 0, 2, 7, 0x08, 17),
++	MUX_GATE_CLR_SET_UPD(OP_AUD_1_SEL, "aud_1_sel", aud_1_parents,
++			     0x0d0, 0x0d4, 0x0d8, 24, 1, 31, 0x08, 20),
++	MUX_GATE_CLR_SET_UPD(OP_AUD_2_SEL, "aud_2_sel", aud_2_parents,
++			     0x0e0, 0x0e4, 0x0e8, 0, 1, 7, 0x08, 21),
++	MUX_GATE_CLR_SET_UPD(OP_AUD_AUDIO_H_SEL, "audio_h_sel", audio_h_parents,
++			     0x100, 0x104, 0x108, 0, 2, 7, 0x08, 29),
++};
++
++#define MCK_SEL(_n, _reg, _bit) \
++	MUX(OP_AUD_I2S0_MCK_SEL + (_n), "apll_i2s" #_n "_mck_sel", mck_parents, _reg, _bit, 1)
++
++static const struct mtk_composite composites[] = {
++	MCK_SEL(0, 0x320, 8), MCK_SEL(1, 0x320, 9), MCK_SEL(2, 0x320, 10),
++	MCK_SEL(3, 0x320, 11), MCK_SEL(4, 0x320, 12), MCK_SEL(5, 0x328, 20),
++	MCK_SEL(6, 0x334, 24), MCK_SEL(7, 0x334, 25), MCK_SEL(8, 0x334, 26),
++	MCK_SEL(9, 0x334, 27),
++	DIV_GATE(OP_AUD_DIV0, "apll12_div0", "apll_i2s0_mck_sel", 0x320, 2, 0x324, 8, 0),
++	DIV_GATE(OP_AUD_DIV1, "apll12_div1", "apll_i2s1_mck_sel", 0x320, 3, 0x324, 8, 8),
++	DIV_GATE(OP_AUD_DIV2, "apll12_div2", "apll_i2s2_mck_sel", 0x320, 4, 0x324, 8, 16),
++	DIV_GATE(OP_AUD_DIV3, "apll12_div3", "apll_i2s3_mck_sel", 0x320, 5, 0x324, 8, 24),
++	DIV_GATE(OP_AUD_DIV4, "apll12_div4", "apll_i2s4_mck_sel", 0x320, 6, 0x328, 8, 0),
++	DIV_GATE(OP_AUD_DIVB, "apll12_divb", "apll12_div4", 0x320, 7, 0x328, 8, 8),
++	DIV_GATE(OP_AUD_DIV5, "apll12_div5", "apll_i2s5_mck_sel", 0x328, 16, 0x328, 4, 28),
++	DIV_GATE(OP_AUD_DIV6, "apll12_div6", "apll_i2s6_mck_sel", 0x334, 20, 0x338, 8, 0),
++	DIV_GATE(OP_AUD_DIV7, "apll12_div7", "apll_i2s7_mck_sel", 0x334, 21, 0x338, 8, 8),
++	DIV_GATE(OP_AUD_DIV8, "apll12_div8", "apll_i2s8_mck_sel", 0x334, 22, 0x338, 8, 16),
++	DIV_GATE(OP_AUD_DIV9, "apll12_div9", "apll_i2s9_mck_sel", 0x334, 23, 0x338, 8, 24),
++};
++
++static const struct mtk_gate_regs infra1_regs = {
++	.set_ofs = 0x88, .clr_ofs = 0x8c, .sta_ofs = 0x94,
++};
++static const struct mtk_gate_regs infra3_regs = {
++	.set_ofs = 0xa4, .clr_ofs = 0xa8, .sta_ofs = 0xac,
++};
++
++static const struct mtk_gate gates[] = {
++	GATE_MTK(OP_AUD_INFRA, "infra_ao_audio", "mt6893_axi_observed",
++		 &infra1_regs, 25, &mtk_clk_gate_ops_setclr),
++	GATE_MTK(OP_AUD_INFRA_26M, "infra_ao_audio26m", "clk26m",
++		 &infra3_regs, 4, &mtk_clk_gate_ops_setclr),
++};
++
++static int op6893_audio_clk_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *np = dev->of_node, *top, *infra;
++	struct clk_hw_onecell_data *data;
++	void __iomem *base;
++	int ret;
++
++	top = of_parse_phandle(np, "mediatek,topckgen", 0);
++	infra = of_parse_phandle(np, "mediatek,infracfg", 0);
++	base = top ? of_iomap(top, 0) : NULL;
++	if (!base || !infra) {
++		ret = -EINVAL;
++		goto put_nodes;
++	}
++
++	ret = -ENOMEM;
++	data = mtk_alloc_clk_data(OP_AUD_NR);
++	if (!data)
++		goto put_nodes;
++
++	/* reg 0 of this node is apmixedsys, as mtk_clk_register_plls() expects. */
++	ret = mtk_clk_register_plls(dev, plls, ARRAY_SIZE(plls), data);
++	if (ret)
++		goto put_nodes;
++	ret = mtk_clk_register_factors(factors, ARRAY_SIZE(factors), data);
++	if (ret)
++		goto put_nodes;
++	ret = mtk_clk_register_muxes(dev, muxes, ARRAY_SIZE(muxes), top,
++				     &op6893_audio_lock, data);
++	if (ret)
++		goto put_nodes;
++	ret = mtk_clk_register_composites(dev, composites, ARRAY_SIZE(composites),
++					  base, &op6893_audio_lock, data);
++	if (ret)
++		goto put_nodes;
++	ret = mtk_clk_register_gates(dev, infra, gates, ARRAY_SIZE(gates), data);
++	if (ret)
++		goto put_nodes;
++	ret = of_clk_add_hw_provider(np, of_clk_hw_onecell_get, data);
++
++	/* Built-in and never unbound: a failed probe only leaves audio off. */
++put_nodes:
++	of_node_put(top);
++	of_node_put(infra);
++	return ret ? dev_err_probe(dev, ret, "audio clocks unavailable\n") : 0;
++}
++
++static const struct of_device_id op6893_audio_clk_of_match[] = {
++	{ .compatible = "realme,op6893-audio-clk" },
++	{ }
++};
++
++static struct platform_driver op6893_audio_clk_driver = {
++	.probe = op6893_audio_clk_probe,
++	.driver = {
++		.name = "clk-op6893-audio",
++		.of_match_table = op6893_audio_clk_of_match,
++		.suppress_bind_attrs = true,
++	},
++};
++
++/*
++ * Everything in the sound path waits for these clocks. Register them only when
++ * user space asks ("start"), so that a fault there cannot prevent booting.
++ */
++static int op6893_audio_start_set(const char *val, const struct kernel_param *kp)
++{
++	static DEFINE_MUTEX(lock);
++	static bool started;
++	bool on;
++	int ret = kstrtobool(val, &on);
++
++	if (ret || !on)
++		return ret;
++	if (system_state != SYSTEM_RUNNING)
++		return -EBUSY;
++
++	mutex_lock(&lock);
++	if (!started)
++		ret = platform_driver_register(&op6893_audio_clk_driver);
++	if (!ret)
++		started = true;
++	mutex_unlock(&lock);
++	return ret;
++}
++
++static const struct kernel_param_ops op6893_audio_start_ops = {
++	.set = op6893_audio_start_set,
++};
++module_param_cb(start, &op6893_audio_start_ops, NULL, 0200);
+diff --git a/include/dt-bindings/clock/op6893-audio-clk.h b/include/dt-bindings/clock/op6893-audio-clk.h
+new file mode 100644
+index 000000000..745e12d17
+--- /dev/null
++++ b/include/dt-bindings/clock/op6893-audio-clk.h
+@@ -0,0 +1,42 @@
++/* SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause */
++#ifndef _DT_BINDINGS_CLK_OP6893_AUDIO_H
++#define _DT_BINDINGS_CLK_OP6893_AUDIO_H
++
++#define OP_AUD_APLL1		0
++#define OP_AUD_APLL2		1
++#define OP_AUD_MAINPLL_D4_D4	2
++#define OP_AUD_MAINPLL_D7_D4	3
++#define OP_AUD_MAINPLL_D5_D8	4
++#define OP_AUD_MAINPLL_D7_D8	5
++#define OP_AUD_MAINPLL_D4_D16	6
++#define OP_AUD_APLL1_D2		7
++#define OP_AUD_APLL1_D4		8
++#define OP_AUD_APLL1_D8		9
++#define OP_AUD_APLL2_D2		10
++#define OP_AUD_APLL2_D4		11
++#define OP_AUD_APLL2_D8		12
++#define OP_AUD_AUDIO_SEL	13
++#define OP_AUD_INTBUS_SEL	14
++#define OP_AUD_ENGEN1_SEL	15
++#define OP_AUD_ENGEN2_SEL	16
++#define OP_AUD_1_SEL		17
++#define OP_AUD_2_SEL		18
++#define OP_AUD_AUDIO_H_SEL	19
++#define OP_AUD_I2S0_MCK_SEL	20	/* ... I2S9 = 29 */
++#define OP_AUD_I2S3_MCK_SEL	23
++#define OP_AUD_DIV0		30
++#define OP_AUD_DIV1		31
++#define OP_AUD_DIV2		32
++#define OP_AUD_DIV3		33
++#define OP_AUD_DIV4		34
++#define OP_AUD_DIVB		35
++#define OP_AUD_DIV5		36
++#define OP_AUD_DIV6		37
++#define OP_AUD_DIV7		38
++#define OP_AUD_DIV8		39
++#define OP_AUD_DIV9		40
++#define OP_AUD_INFRA		41
++#define OP_AUD_INFRA_26M	42
++#define OP_AUD_NR		43
++
++#endif
+diff --git a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
+index 8e251e1d8..bc33338e8 100644
+--- a/sound/soc/codecs/Kconfig
++++ b/sound/soc/codecs/Kconfig
+@@ -732,6 +732,13 @@ config SND_SOC_AW88399_LIB
+ 	tristate
+ 	select SND_SOC_AW88395_LIB
+ 
++config SND_SOC_AW882XX
++	tristate "Awinic AW882xx vendor driver (chip ID 1852 and others)"
++	depends on I2C
++	help
++	  Vendor GPL driver v1.15.0 for smart amplifiers without an
++	  upstream driver, such as the two speakers of the Nord 2T.
++
+ config SND_SOC_AW88399
+ 	tristate "Soc Audio for awinic aw88399"
+ 	depends on I2C
+diff --git a/sound/soc/codecs/Makefile b/sound/soc/codecs/Makefile
+index 3d122ace7..e57eec1f4 100644
+--- a/sound/soc/codecs/Makefile
++++ b/sound/soc/codecs/Makefile
+@@ -498,6 +498,7 @@ obj-$(CONFIG_SND_SOC_AW88395_LIB) += snd-soc-aw88395-lib.o
+ obj-$(CONFIG_SND_SOC_AW88395)	+=snd-soc-aw88395.o
+ obj-$(CONFIG_SND_SOC_AW88166)	+=snd-soc-aw88166.o
+ obj-$(CONFIG_SND_SOC_AW88261)	+=snd-soc-aw88261.o
++obj-$(CONFIG_SND_SOC_AW882XX)	+= aw882xx/
+ obj-$(CONFIG_SND_SOC_AW88399)	+= snd-soc-aw88399.o
+ obj-$(CONFIG_SND_SOC_AW88399_LIB) += snd-soc-aw88399-lib.o
+ obj-$(CONFIG_SND_SOC_BD28623)	+= snd-soc-bd28623.o
+diff --git a/sound/soc/codecs/aw882xx/Makefile b/sound/soc/codecs/aw882xx/Makefile
+new file mode 100644
+index 000000000..4afb3b21a
+--- /dev/null
++++ b/sound/soc/codecs/aw882xx/Makefile
+@@ -0,0 +1,4 @@
++# SPDX-License-Identifier: GPL-2.0-only
++snd-soc-aw882xx-y := aw882xx.o aw882xx_device.o aw882xx_dsp.o aw882xx_monitor.o \
++	aw882xx_bin_parse.o aw882xx_init.o aw882xx_calib.o aw882xx_spin.o
++obj-$(CONFIG_SND_SOC_AW882XX) += snd-soc-aw882xx.o
+diff --git a/sound/soc/mediatek/mt8192/mt6893-mt6359.c b/sound/soc/mediatek/mt8192/mt6893-mt6359.c
+index 3b9fe8e7a..fe8c445b1 100644
+--- a/sound/soc/mediatek/mt8192/mt6893-mt6359.c
++++ b/sound/soc/mediatek/mt8192/mt6893-mt6359.c
+@@ -95,6 +95,10 @@ static int mt6893_cs35l41_i2s_hw_params(struct snd_pcm_substream *substream,
+ 	int i, ret;
+ 
+ 	for_each_rtd_codec_dais(rtd, i, codec_dai) {
++		/* Other amplifiers (AW882xx) lock to BCLK and pick their slot alone. */
++		if (!of_device_is_compatible(codec_dai->dev->of_node, "cirrus,cs35l41"))
++			continue;
++
+ 		ret = snd_soc_component_set_sysclk(codec_dai->component,
+ 						   CS35L41_CLKID_SCLK, 0,
+ 						   clk_freq, SND_SOC_CLOCK_IN);
+-- 
+2.43.0
+

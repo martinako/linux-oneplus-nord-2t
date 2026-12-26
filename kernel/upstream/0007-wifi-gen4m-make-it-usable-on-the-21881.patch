@@ -1,0 +1,77 @@
+From aef2bc7f1d88c2c28382644a77d6c533911994aa Mon Sep 17 00:00:00 2001
+From: martinako <martinako@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:37:09 +0100
+Subject: [PATCH 07/13] wifi: gen4m: make it usable on the 21881
+
+Ignore country hints from user space, which deadlock, and keep the driver's
+messages.
+
+Signed-off-by: martinako <martinako@users.noreply.github.com>
+---
+ .../boot/dts/mediatek/mt6893-op6893-21881-boot.dts   |  5 +++++
+ .../mediatek/connectivity/wlan_drv_gen4m/Makefile    |  2 +-
+ .../wlan_drv_gen4m/os/linux/gl_cfg80211.c            | 12 ++++++++++++
+ 3 files changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+index cfadd3bd3..47c988761 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+@@ -119,6 +119,11 @@ pins {
+ 	};
+ };
+ 
++/* Wi-Fi enabled; the chip stays off until user space writes to /dev/wmtWifi. */
++&wifi {
++	status = "okay";
++};
++
+ /*
+  * FT3518 touch. Stock .3102 DTBO entry 7 (project_id 0x5579 = 21881):
+  * 0x38, IRQ GPIO 21 falling edge, reset GPIO 20, 3.0 V from mt6360 ldo2.
+diff --git a/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/Makefile b/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/Makefile
+index e57c65f6a..405e623ec 100644
+--- a/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/Makefile
++++ b/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/Makefile
+@@ -428,7 +428,7 @@ endif
+ ifneq ($(TARGET_BUILD_VARIANT),user)
+     ccflags-y += -DBUILD_QA_DBG=1
+ else
+-    ccflags-y += -DBUILD_QA_DBG=0
++    ccflags-y += -DBUILD_QA_DBG=1
+ endif
+ 
+ ifeq ($(CONFIG_MTK_COMBO_WIFI),y)
+diff --git a/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/os/linux/gl_cfg80211.c b/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/os/linux/gl_cfg80211.c
+index 41ed13795..e772ac114 100644
+--- a/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/os/linux/gl_cfg80211.c
++++ b/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/os/linux/gl_cfg80211.c
+@@ -82,6 +82,7 @@
+ #include "gl_cfg80211.h"
+ #include "gl_vendor.h"
+ #include "gl_p2p_os.h"
++#include <linux/soc/mediatek/op6893-conn.h>
+ 
+ /*******************************************************************************
+  *                              C O N S T A N T S
+@@ -5998,6 +5999,17 @@ mtk_reg_notify(IN struct wiphy *pWiphy,
+ 		return;
+ 	}
+ 
++	/*
++	 * cfg80211 calls the notifier with RTNL and the wiphy mutex held, and
++	 * wiphy_apply_custom_regulatory() below takes both: a user country
++	 * hint deadlocks.  Keep the world domain already applied at probe.
++	 */
++	if (op6893_conn_board() && pRequest &&
++	    pRequest->initiator != NL80211_REGDOM_SET_BY_DRIVER) {
++		pr_info("wlan: country hint ignored, keeping world domain\n");
++		return;
++	}
++
+ 	/*
+ 	 * Awlays use wlan0's base wiphy pointer to update reg notifier.
+ 	 * Because only one reg state machine is handled.
+-- 
+2.43.0
+

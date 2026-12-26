@@ -1,0 +1,42 @@
+From 7a0961f9fa1b71471e2dd470dd8d9c433f26c55f Mon Sep 17 00:00:00 2001
+From: martinako <martinako@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:37:08 +0100
+Subject: [PATCH 02/13] arm64: op6893: keep the previous boot's log in ramoops
+
+Only on the 21881: append after the previous boot's log instead of clearing it, so a hang can still be read on the next boot. Other boards keep clearing it.
+
+Signed-off-by: martinako <martinako@users.noreply.github.com>
+---
+ arch/arm64/kernel/op6893-boot.c | 15 ++++++++++++---
+ 1 file changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/kernel/op6893-boot.c b/arch/arm64/kernel/op6893-boot.c
+index 2b91017c9..8b995c1b5 100644
+--- a/arch/arm64/kernel/op6893-boot.c
++++ b/arch/arm64/kernel/op6893-boot.c
+@@ -89,10 +89,19 @@ phys_addr_t __init op6893_prepare_fdt(phys_addr_t lk_phys)
+ 					     pgprot_val(pgprot_writecombine(PAGE_KERNEL)));
+ 	if (!console_buffer)
+ 		panic("op6893: cannot map early console");
++	/* Append after the previous boot's log, so a hang can still be read. */
++	if (IS_ENABLED(CONFIG_ARM64_OP6893_21881) &&
++	    console_buffer[0] == OP6893_RAM_SIG &&
++	    console_buffer[1] < OP6893_CAPACITY &&
++	    console_buffer[2] <= OP6893_CAPACITY &&
++	    console_buffer[2] >= console_buffer[1]) {
++		cursor = console_buffer[1];
++		used = console_buffer[2];
++	}
+ 	WRITE_ONCE(console_buffer[0], 0);
+-	WRITE_ONCE(console_buffer[1], 0);
+-	WRITE_ONCE(console_buffer[2], 0);
+-	/* Make the empty header visible before marking it valid. */
++	WRITE_ONCE(console_buffer[1], cursor);
++	WRITE_ONCE(console_buffer[2], used);
++	/* Make the header visible before marking it valid. */
+ 	wmb();
+ 	WRITE_ONCE(console_buffer[0], OP6893_RAM_SIG);
+ 	dsb(sy);
+-- 
+2.43.0
+

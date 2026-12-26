@@ -1,0 +1,49 @@
+From d378b86e2ff114fd5c1a92b7d61ad0fc8a825abe Mon Sep 17 00:00:00 2001
+From: martinako <martinako@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:37:11 +0100
+Subject: [PATCH 13/13] arm64: dts: op6893-21881: vibration motor
+
+For the nord2t_haptic module.
+
+Signed-off-by: martinako <martinako@users.noreply.github.com>
+---
+ .../dts/mediatek/mt6893-op6893-21881-boot.dts | 23 +++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+index 9ee6f3e20..9fd3de32b 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+@@ -379,6 +379,29 @@ map0 {
+ 	};
+ };
+ 
++/*
++ * Awinic haptics at 0x5a on the stock i2c9 pins (SCL 120, SDA 121),
++ * bit-banged. Address, reset GPIO 110 and IRQ GPIO 135: stock .3102 DTBO
++ * entry 7. The driver is a module, so the compatible is ours.
++ */
++/ {
++	i2c-haptic {
++		compatible = "i2c-gpio";
++		sda-gpios = <&pio 121 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		scl-gpios = <&pio 120 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		i2c-gpio,delay-us = <2>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		haptic@5a {
++			compatible = "nord2t,haptic";
++			reg = <0x5a>;
++			reset-gpios = <&pio 110 GPIO_ACTIVE_LOW>;
++			interrupts-extended = <&pio 135 IRQ_TYPE_EDGE_FALLING>;
++		};
++	};
++};
++
+ /*
+  * PSCI sleep states with the vendor's parameters (mt6893.dts). They start
+  * disabled; user space enables each one through sysfs. The MCUSYS and s2idle
+-- 
+2.43.0
+

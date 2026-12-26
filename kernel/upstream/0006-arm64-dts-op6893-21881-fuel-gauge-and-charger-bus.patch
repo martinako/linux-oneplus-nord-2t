@@ -1,0 +1,91 @@
+From c76b5ef667dc56955a2080bff9080eb25d663fd2 Mon Sep 17 00:00:00 2001
+From: martinako <martinako@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:37:09 +0100
+Subject: [PATCH 06/13] arm64: dts: op6893-21881: fuel gauge and charger bus
+
+The charger has no driver on purpose: its registers are only read.
+
+Signed-off-by: martinako <martinako@users.noreply.github.com>
+---
+ .../dts/mediatek/mt6893-op6893-21881-boot.dts | 58 +++++++++++++++++++
+ 1 file changed, 58 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+index 2a96b23ac..cfadd3bd3 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+@@ -50,6 +50,44 @@ chosen {
+ 		bootargs = "rdinit=/init maxcpus=8 quiet loglevel=3 vt.global_cursor_default=0 clk_ignore_unused regulator_ignore_unused fw_devlink=off panic=0 ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000 ramoops.record_size=0x20000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x10000 ramoops.ftrace_size=0x1000 ramoops.ecc=0 console=ttyGS0,115200 console=tty0";
+ 	};
+ 
++	/*
++	 * Fuel gauge. Stock 21881 (cust_mt6893_oplus_charge_21881.dtsi):
++	 * oplus,bq27541-battery@55 with qcom,batt_bq28z610 on i2c7, pins
++	 * GPIO124 (SCL7) / GPIO125 (SDA7). Same pins and address as the 21651
++	 * board, so its GPIO-bitbanged bus is reused unchanged. Read-only: no
++	 * monitored-battery, so the driver does not write gauge parameters.
++	 */
++	i2c-battery {
++		compatible = "i2c-gpio";
++		sda-gpios = <&pio 125 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		scl-gpios = <&pio 124 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		i2c-gpio,delay-us = <5>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&battery_i2c_pins>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		fuel-gauge@55 {
++			compatible = "ti,bq28z610";
++			reg = <0x55>;
++		};
++	};
++
++	/*
++	 * MP2650 charger bus (0x5c, stock i2c11), same pins as the 21651
++	 * probe. No child device on purpose: registers are only read with i2c-dev.
++	 */
++	i2c-charger {
++		compatible = "i2c-gpio";
++		sda-gpios = <&pio 127 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		scl-gpios = <&pio 126 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		i2c-gpio,delay-us = <10>;
++		i2c-gpio,timeout-ms = <25>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&charger_i2c_pins>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
+ };
+ 
+ /* PMIC real-time clock (stock MT6359). */
+@@ -61,6 +99,26 @@ rtc {
+ 	};
+ };
+ 
++&pio {
++	charger_i2c_pins: charger-i2c-pins {
++		pins {
++			pinmux = <PINMUX_GPIO126__FUNC_GPIO126>,
++				 <PINMUX_GPIO127__FUNC_GPIO127>;
++			input-enable;
++			bias-pull-up;
++		};
++	};
++
++	battery_i2c_pins: battery-i2c-pins {
++		pins {
++			pinmux = <PINMUX_GPIO124__FUNC_GPIO124>,
++				 <PINMUX_GPIO125__FUNC_GPIO125>;
++			input-enable;
++			bias-pull-up;
++		};
++	};
++};
++
+ /*
+  * FT3518 touch. Stock .3102 DTBO entry 7 (project_id 0x5579 = 21881):
+  * 0x38, IRQ GPIO 21 falling edge, reset GPIO 20, 3.0 V from mt6360 ldo2.
+-- 
+2.43.0
+

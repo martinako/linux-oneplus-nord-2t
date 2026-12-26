@@ -1,0 +1,108 @@
+From 020fd77a2f24cfb91414492ecb485ac0edd8e944 Mon Sep 17 00:00:00 2001
+From: martinako <martinako@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:37:08 +0100
+Subject: [PATCH 01/13] arm64: op6893: add the OnePlus Nord 2T (21881) board
+
+UFS, USB gadget, real-time clock, watchdog, reboot to fastboot and kernel
+command line. The bootloader's own memory layout is kept.
+
+Signed-off-by: martinako <martinako@users.noreply.github.com>
+---
+ arch/arm64/Kconfig                            |  6 +++
+ .../dts/mediatek/mt6893-op6893-21881-boot.dts | 51 +++++++++++++++++++
+ arch/arm64/kernel/Makefile                    |  4 ++
+ 3 files changed, 61 insertions(+)
+ create mode 100644 arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index 718399a5a..8929f74ec 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -2609,6 +2609,12 @@ config ARM64_OP6893_BRINGUP
+ 	  Merge the LK bootloader memory layout and boot parameters with an
+ 	  embedded OP6893 device tree before the early memory scan.
+ 
++config ARM64_OP6893_21881
++	bool "Use the OP6893 21881 (OnePlus Nord 2T) board device tree"
++	depends on ARM64_OP6893_BRINGUP && !ARM64_OP6893_21651
++	help
++	  Embed the OnePlus Nord 2T (karen) board device tree.
++
+ config ARM64_OP6893_21651
+ 	bool "Use the OP6893 21651 board device tree"
+ 	depends on ARM64_OP6893_BRINGUP
+diff --git a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+new file mode 100644
+index 000000000..1a18dfa01
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * OnePlus Nord 2T (karen, OPlus project 21881), started directly by OnePlus' LK
++ * bootloader (Android 14).
++ *
++ * Where the values come from:
++ *  - LK reserved-memory: mblock-16-pstore 0x48090000/0xe0000 and
++ *    mblock-18-framebuffer 0x76e10000/0x1df0000, read with root on .3102.
++ *  - Stock 21881 DTS (OnePlusOSS a5cdca1): MT6360 IRQ on GPIO 24 (i2c5),
++ *    FT3518 at 0x38 on i2c0 (IRQ GPIO 21), volume down on GPIO 155:
++ *    same as the shared op6893 board file.
++ *  - LK cmdline panel: oplus20615_samsung_ams643ye05 (same panel as 20615).
++ */
++#include "mt6893-op6893-boot.dts"
++
++/ {
++	model = "OnePlus Nord 2T";
++
++	/delete-node/ framebuffer@796fc000;
++	/delete-node/ fbkick;
++	/delete-node/ gpu-probe;
++
++	/* Kernel log also on the USB ACM console, so a hang leaves a trace on the PC.
++	 * tty0 goes last: with ttyGS0 as /dev/console every close by systemd waits
++	 * GS_CLOSE_TIMEOUT (15 s) when nobody reads the port on the PC. */
++	chosen {
++		bootargs = "rdinit=/init maxcpus=8 quiet loglevel=3 vt.global_cursor_default=0 clk_ignore_unused regulator_ignore_unused fw_devlink=off panic=0 ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000 ramoops.record_size=0x20000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x10000 ramoops.ftrace_size=0x1000 ramoops.ecc=0 console=ttyGS0,115200 console=tty0";
++	};
++
++};
++
++/* PMIC real-time clock (stock MT6359). */
++&pwrap {
++	pmic {
++		rtc {
++			compatible = "mediatek,mt6359-rtc", "mediatek,mt6358-rtc";
++		};
++	};
++};
++
++/* Allow reboot("bootloader") from the shell (rb), as on 21651. */
++&watchdog {
++	compatible = "mediatek,mt6589-wdt", "syscon", "simple-mfd";
++
++	reboot-mode {
++		compatible = "syscon-reboot-mode";
++		offset = <0x24>;
++		mask = <0x0f>;
++		mode-bootloader = <3>;
++	};
++};
+diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
+index 13d6402cd..88d2e69e7 100644
+--- a/arch/arm64/kernel/Makefile
++++ b/arch/arm64/kernel/Makefile
+@@ -103,6 +103,10 @@ obj-$(CONFIG_ARM64_OP6893_CONN_PREFLIGHT) += op6893-conn.o
+ obj-$(CONFIG_ARM64_OP6893_FBKICK) += op6893-fbkick.o
+ 
+ op6893-boot-dts := mt6893-op6893-boot.dts
++ifeq ($(CONFIG_ARM64_OP6893_21881),y)
++op6893-boot-dts := mt6893-op6893-21881-boot.dts
++endif
++
+ ifeq ($(CONFIG_ARM64_OP6893_21651),y)
+ op6893-boot-dts := mt6893-op6893-21651-boot.dts
+ endif
+-- 
+2.43.0
+
