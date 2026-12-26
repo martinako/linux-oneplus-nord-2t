@@ -1,6 +1,6 @@
 # Encàrrec per a Codex · A1: kernel 4.19 compilat des de codi
 
-Data: 14 de desembre de 2026. Autor: Claude, per encàrrec de Martí. Respon en català.
+Data: 14 de desembre de 2026. Autor: Claude, per encàrrec del propietari. Respon en català.
 
 ## 0. Abans de començar: llegeix el context
 
@@ -17,11 +17,11 @@ Aquest repositori (`martinako/nord2t-linux`) és el registre comú del projecte.
 - Unitat: **OnePlus Nord 2T CPH2399**, projecte **21881**, OxygenOS **`CPH2399_14.0.0.3102(EX01)`**, kernel de fàbrica `4.19.191+ #1 SMP PREEMPT Wed Oct 28 10:34:24 CST 2026`.
 - Bootloader **desbloquejat**. Ranura activa **B**; la ranura A conserva el `.2701`.
 - **Root** amb Magisk 31.1 a `boot_b`.
-- **Còpia de seguretat** de 76 particions verificada amb SHA-256, al PC de Martí a `~/nord2t/backups`. **Privada: no la llegeixis, no la copiïs i no la pugis.**
+- **Còpia de seguretat** de 76 particions verificada amb SHA-256, al PC del propietari a `~/nord2t/backups`. **Privada: no la llegeixis, no la copiïs i no la pugis.**
 - **A0 / A0.1 funcionen**: el kernel de fàbrica + el nostre `/init` arrenquen des de `boot_b` i donen un shell de BusyBox per USB (`/dev/ttyACM0`).
 - Adreces confirmades amb root: pstore `0x48090000`/`0xe0000` i framebuffer `0x76e10000`. Coincideixen amb MT6891-Mainline. Panell segons el LK: `oplus20615_samsung_ams643ye05`.
 
-### Fitxers al PC de Martí (`~/nord2t`)
+### Fitxers al PC del propietari (`~/nord2t`)
 
 | Fitxer | Què és |
 |---|---|
@@ -53,13 +53,13 @@ Aquest repositori (`martinako/nord2t-linux`) és el registre comú del projecte.
 - Imatge `a1-boot.img` amb el seu SHA-256. La imatge **no** es puja al repositori: deixa-la a `~/nord2t/`.
 - Un registre a `registres/` amb el que hagis fet i el que hagi fallat.
 
-### Criteris d'èxit (a la prova, que farà Martí)
+### Criteris d'èxit (a la prova, que farà el propietari)
 
 Al shell d'A0.1: `uname -r` → `4.19.191-nord2t-a1`, i el gadget USB i el shell funcionen igual que amb el kernel de fàbrica.
 
 ## 3. Normes
 
-- **No flashegis, no reiniciïs i no modifiquis el telèfon.** Les proves les fa Martí, seguint `docs/prova-*.md`.
+- **No flashegis, no reiniciïs i no modifiquis el telèfon.** Les proves les fa el propietari, seguint `docs/prova-*.md`.
 - **Privacitat**: mai al repositori el número de sèrie, l'IMEI, les MAC, `ogauge_auth`, `backups/` ni imatges de particions. El `.gitignore` ja bloqueja `*.img`.
 - Cada afirmació, amb el seu origen: **[M]** el teu telèfon, **[N]** un altre Nord 2T, **[P]** una altra placa, **[C]** codi oficial o **[H]** hipòtesi.
 - Mentrestant, Claude treballa en la **via B** (DTS del `karen` per a MT6891-Mainline). No toquis `b/` ni `docs/via-b*.md` sense coordinar-ho.

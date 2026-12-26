@@ -1,6 +1,6 @@
 # Prova B4 · Debian a la partició userdata
 
-**Decisió de Martí (24-12-2026)**: es fa servir `userdata` (~119 GB) per a Debian. **Android deixa d'arrencar** fins que s'esborri la partició (`fastboot -w`). Fastboot, el LK i les còpies de seguretat no es toquen.
+**Decisió del propietari (24-12-2026)**: es fa servir `userdata` (~119 GB) per a Debian. **Android deixa d'arrencar** fins que s'esborri la partició (`fastboot -w`). Fastboot, el LK i les còpies de seguretat no es toquen.
 
 Imatge `b4-boot.img`, SHA-256 `fcffea7b5cb44b08e911f04a53e22dc74eaccfdf2e219d3e2f86e6bc6d09f540`, kernel `7.3.3-nord2t-b4+`.
 
