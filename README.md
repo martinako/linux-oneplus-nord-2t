@@ -40,6 +40,7 @@ There is no image to download. The kernel needs files that belong to the manufac
 - **[Pitfalls](docs/pitfalls.md)**: what hangs, overheats or misleads on this chip (MT6893, Dimensity 1200/1300).
 - **[Technical documentation](docs/README.md)**: how each component works, what went wrong and why.
 - **[Kernel patches](kernel/patches)**, split by subject, on top of MT6891-Mainline.
+- **[How it was made](docs/history.md)**: the road from stock Android to Fedora, step by step, with the early scripts and test logs.
 
 Tried it, or got something else working? See [CONTRIBUTING.md](CONTRIBUTING.md).
 

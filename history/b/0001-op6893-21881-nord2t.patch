@@ -1,0 +1,207 @@
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index 718399a5a..fd986b910 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -2609,6 +2609,20 @@ config ARM64_OP6893_BRINGUP
+ 	  Merge the LK bootloader memory layout and boot parameters with an
+ 	  embedded OP6893 device tree before the early memory scan.
+ 
++config ARM64_OP6893_21881
++	bool "Use the OP6893 21881 (OnePlus Nord 2T) board device tree"
++	depends on ARM64_OP6893_BRINGUP && !ARM64_OP6893_21651
++	help
++	  Embed the minimal OnePlus Nord 2T (karen) board device tree used for
++	  the first direct LK bring-up stage (USB console, UFS, pstore).
++
++config ARM64_OP6893_21881_NOFBKICK
++	bool "21881 board device tree without the fbkick refresher"
++	depends on ARM64_OP6893_21881
++	help
++	  Diagnostic variant of the 21881 board: keep the LK framebuffer but do
++	  not bind the fbkick driver.
++
+ config ARM64_OP6893_21651
+ 	bool "Use the OP6893 21651 board device tree"
+ 	depends on ARM64_OP6893_BRINGUP
+diff --git a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+new file mode 100644
+index 000000000..3e4b0d32c
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+@@ -0,0 +1,123 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * OnePlus Nord 2T (karen, OPlus project 21881) — direct LK bring-up, stage B1.
++ *
++ * Minimal board: UFS, USB gadget (MTU3, USB2), pstore, watchdog and keys.
++ * B2: read-only battery monitoring through the BQ28Z610 fuel gauge.
++ * B3: LK framebuffer (simple-framebuffer) kept alive by op6893 fbkick.
++ * Display, touch, connectivity and GPU are left out on purpose until the
++ * USB console is proven on this LK (OnePlus Android 14, not realme 20615).
++ *
++ * Evidence for the shared parts (nord2t-linux repository):
++ *  - LK reserved-memory: mblock-16-pstore 0x48090000/0xe0000 and
++ *    mblock-18-framebuffer 0x76e10000/0x1df0000, read with root on .3102.
++ *  - Stock 21881 DTS (OnePlusOSS a5cdca1): MT6360 IRQ on GPIO 24 (i2c5),
++ *    FT3518 at 0x38 on i2c0 (IRQ GPIO 21), volume down on GPIO 155:
++ *    same as the shared op6893 board file.
++ *  - LK cmdline panel: oplus20615_samsung_ams643ye05 (same panel as 20615).
++ */
++#include "mt6893-op6893-boot.dts"
++
++/ {
++	model = "OnePlus Nord 2T 21881 (direct LK bring-up, B3)";
++
++	/delete-node/ framebuffer@796fc000;
++	/delete-node/ fbkick;
++	/delete-node/ gpu-probe;
++	/delete-node/ conn-preflight;
++
++	/*
++	 * B3: same scanout as 21651. LK reserves mblock-18-framebuffer at
++	 * 0x76e10000 size 0x1df0000 on this unit (.3102, read with root), the
++	 * exact values op6893_merge_fdt() checks before enabling both nodes.
++	 * Panel per LK cmdline: oplus20615_samsung_ams643ye05 (DSI command mode).
++	 */
++	framebuffer@76e10000 {
++		compatible = "simple-framebuffer";
++		reg = <0 0x76e10000 0 0x9f6000>;
++		width = <1080>;
++		height = <2400>;
++		stride = <4352>;
++		format = "a8r8g8b8";
++		status = "disabled"; /* enabled only after LK reservation check */
++	};
++
++	fbkick {
++		compatible = "op6893,fbkick";
++		op6893,framebuffer = <0x76e10000>;
++		status = "disabled";
++	};
++
++	/* B3: kernel log also on the USB ACM console, so a hang leaves a trace on the PC. */
++	chosen {
++		bootargs = "rdinit=/init maxcpus=8 loglevel=8 ignore_loglevel initcall_debug clk_ignore_unused regulator_ignore_unused fw_devlink=off panic=0 ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000 ramoops.record_size=0x20000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x10000 ramoops.ftrace_size=0x1000 ramoops.ecc=0 console=tty0 console=ttyGS0,115200";
++	};
++
++	/*
++	 * B2: fuel gauge. Stock 21881 (cust_mt6893_oplus_charge_21881.dtsi):
++	 * oplus,bq27541-battery@55 with qcom,batt_bq28z610 on i2c7, pins
++	 * GPIO124 (SCL7) / GPIO125 (SDA7). Same pins and address as the 21651
++	 * board, so its GPIO-bitbanged bus is reused unchanged. Read-only: no
++	 * monitored-battery, so the driver does not write gauge parameters.
++	 */
++	i2c-battery {
++		compatible = "i2c-gpio";
++		sda-gpios = <&pio 125 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		scl-gpios = <&pio 124 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		i2c-gpio,delay-us = <5>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&battery_i2c_pins>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		fuel-gauge@55 {
++			compatible = "ti,bq28z610";
++			reg = <0x55>;
++		};
++	};
++};
++
++&pio {
++	battery_i2c_pins: battery-i2c-pins {
++		pins {
++			pinmux = <PINMUX_GPIO124__FUNC_GPIO124>,
++				 <PINMUX_GPIO125__FUNC_GPIO125>;
++			input-enable;
++			bias-pull-up;
++		};
++	};
++};
++
++/* No GPU, Wi-Fi or Bluetooth in B1. */
++&gpu {
++	status = "disabled";
++};
++
++&{/btif@1100c000} {
++	status = "disabled";
++};
++
++&wifi {
++	status = "disabled";
++};
++
++&{/bt@18000000} {
++	status = "disabled";
++};
++
++/* Touch is described identically in the stock 21881 tree; enabled in a later stage. */
++&{/soc/i2c@11015000/touchscreen@38} {
++	status = "disabled";
++};
++
++/* Allow reboot("bootloader") from the shell (rb), as on 21651. To be confirmed on this LK. */
++&watchdog {
++	compatible = "mediatek,mt6589-wdt", "syscon", "simple-mfd";
++
++	reboot-mode {
++		compatible = "syscon-reboot-mode";
++		offset = <0x24>;
++		mask = <0x0f>;
++		mode-bootloader = <3>;
++	};
++};
+diff --git a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-nofbkick.dts b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-nofbkick.dts
+new file mode 100644
+index 000000000..c70eb752b
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-nofbkick.dts
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * OnePlus Nord 2T 21881, stage B3a: LK framebuffer as simple-framebuffer but
++ * without the fbkick refresher (driver left unbound), to isolate a hang seen
++ * with B3.
++ */
++#include "mt6893-op6893-21881-boot.dts"
++
++/ {
++	model = "OnePlus Nord 2T 21881 (direct LK bring-up, B3a no fbkick)";
++
++	fbkick {
++		compatible = "nord2t,fbkick-unbound";
++	};
++};
+diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
+index 13d6402cd..a53ce53c6 100644
+--- a/arch/arm64/kernel/Makefile
++++ b/arch/arm64/kernel/Makefile
+@@ -103,6 +103,13 @@ obj-$(CONFIG_ARM64_OP6893_CONN_PREFLIGHT) += op6893-conn.o
+ obj-$(CONFIG_ARM64_OP6893_FBKICK) += op6893-fbkick.o
+ 
+ op6893-boot-dts := mt6893-op6893-boot.dts
++ifeq ($(CONFIG_ARM64_OP6893_21881),y)
++op6893-boot-dts := mt6893-op6893-21881-boot.dts
++endif
++ifeq ($(CONFIG_ARM64_OP6893_21881_NOFBKICK),y)
++op6893-boot-dts := mt6893-op6893-21881-nofbkick.dts
++endif
++
+ ifeq ($(CONFIG_ARM64_OP6893_21651),y)
+ op6893-boot-dts := mt6893-op6893-21651-boot.dts
+ endif
+diff --git a/arch/arm64/kernel/op6893-fdt.c b/arch/arm64/kernel/op6893-fdt.c
+index 827a6a784..009606b0b 100644
+--- a/arch/arm64/kernel/op6893-fdt.c
++++ b/arch/arm64/kernel/op6893-fdt.c
+@@ -126,7 +126,8 @@ static int __init copy_ccci_header(void *dst, const void *board, const void *lk)
+ 
+ static int __init enable_21651_display(void *dst)
+ {
+-#if defined(CONFIG_ARM64_OP6893_21651) && defined(CONFIG_ARM64_OP6893_FBKICK)
++#if (defined(CONFIG_ARM64_OP6893_21651) || defined(CONFIG_ARM64_OP6893_21881)) && \
++	defined(CONFIG_ARM64_OP6893_FBKICK)
+ 	static const char * const paths[] = { "/framebuffer@76e10000", "/fbkick" };
+ 	const void *reg;
+ 	int node, len, i, ret;

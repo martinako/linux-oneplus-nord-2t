@@ -1,0 +1,11 @@
+dir /dev 0755 0 0
+nod /dev/console 0600 0 0 c 5 1
+dir /proc 0555 0 0
+dir /sys 0555 0 0
+dir /newroot 0755 0 0
+dir /bin 0755 0 0
+file /init /home/claude/bN/init 0755 0 0
+file /a0init /home/claude/bN/a0init 0750 0 0
+file /bin/busybox /home/claude/bN/busybox 0755 0 0
+slink /bin/sh /bin/busybox 0777 0 0
+slink /bin/rb /a0init 0777 0 0

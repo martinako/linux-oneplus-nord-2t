@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * OnePlus Nord 2T 21881, stage B3a: LK framebuffer as simple-framebuffer but
+ * without the fbkick refresher (driver left unbound), to isolate a hang seen
+ * with B3.
+ */
+#include "mt6893-op6893-21881-boot.dts"
+
+/ {
+	model = "OnePlus Nord 2T 21881 (direct LK bring-up, B3a no fbkick)";
+
+	fbkick {
+		compatible = "nord2t,fbkick-unbound";
+	};
+};

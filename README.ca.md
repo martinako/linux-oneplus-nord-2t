@@ -42,6 +42,7 @@ La documentació tècnica és en anglès:
 - **[Paranys](docs/pitfalls.md)**: què es penja, s'escalfa o enganya amb aquest xip (MT6893, Dimensity 1200/1300).
 - **[Documentació per components](docs/README.md)**: com funciona cadascun, què va fallar i per què.
 - **[Pedaços del kernel](kernel/patches)**, separats per temes, sobre MT6891-Mainline.
+- **[Com es va fer](docs/historia.ca.md)**: el camí d'Android de fàbrica fins a Fedora, pas a pas, amb els primers scripts i registres de proves.
 
 Ho has provat, o has fet funcionar alguna cosa més? Mira [CONTRIBUTING.md](CONTRIBUTING.md) (en anglès).
 
