@@ -1,0 +1,3 @@
+# Let the desktop user (video group) control the MT6360 flashlight LED class
+# channels without running nord2t-flashlight as root.
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="white:flash-*", RUN+="/bin/sh -c 'chgrp video /sys/class/leds/%k/brightness && chmod 0660 /sys/class/leds/%k/brightness'"

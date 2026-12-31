@@ -1,0 +1,71 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Control the MT6360 rear flashlight (both LED channels).
+# Usage: nord2t-flashlight [on [level] | off | toggle | status]
+# Levels are the LED class brightness values 1..11 (25..150 mA per channel).
+set -eu
+LEDS="/sys/class/leds/white:flash-1 /sys/class/leds/white:flash-2"
+DEFAULT=8
+
+usage() {
+	echo "usage: $0 [on [1-11] | off | toggle | status]" >&2
+	exit 2
+}
+
+check_leds() {
+	for d in $LEDS; do
+		[ -r "$d/max_brightness" ] || {
+			echo "$0: missing $d (is the mt6360 LED driver loaded?)" >&2
+			exit 1
+		}
+	done
+}
+
+set_level() {
+	level=$1
+	case "$level" in
+	''|*[!0-9]*) usage ;;
+	esac
+	for d in $LEDS; do
+		max=$(cat "$d/max_brightness")
+		if [ "$level" -gt "$max" ]; then
+			echo "$0: level $level is above max $max" >&2
+			exit 2
+		fi
+		if [ ! -w "$d/brightness" ]; then
+			echo "$0: cannot write $d/brightness (need video group / udev rule)" >&2
+			exit 1
+		fi
+		printf '%s\n' "$level" > "$d/brightness"
+	done
+}
+
+get_level() {
+	set -- $LEDS
+	cat "$1/brightness"
+}
+
+check_leds
+case "${1:-toggle}" in
+on|torch)
+	set_level "${2:-$DEFAULT}"
+	;;
+off)
+	set_level 0
+	;;
+toggle)
+	if [ "$(get_level)" -gt 0 ]; then
+		set_level 0
+	else
+		set_level "$DEFAULT"
+	fi
+	;;
+status)
+	for d in $LEDS; do
+		printf '%s: %s/%s\n' "${d##*/}" "$(cat "$d/brightness")" "$(cat "$d/max_brightness")"
+	done
+	;;
+*)
+	usage
+	;;
+esac
