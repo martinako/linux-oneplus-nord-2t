@@ -25,7 +25,7 @@ No és un emulador, ni Termux, ni un contenidor a dins d'Android. El carregador 
 | Suspensió | ✅ | Al cap d'un minut amb la pantalla apagada; el desperta el botó d'engegada. Gasta un 5 % de bateria per hora, aproximadament |
 | Bateria | ✅ | Unes 7 hores amb la pantalla encesa |
 | Càrrega | ⚠️ | Lenta (300 mA) i sense control des de Linux |
-| Vibració | ⚠️ | Només amb una ordre al terminal |
+| Vibració | ✅ | Retroalimentació estàndard d'entrada (`FF_RUMBLE`) i `nord2t-vibrate` |
 | Micròfon, gir automàtic, vídeo per maquinari | ❌ | |
 | Trucades, dades mòbils, càmeres, GPS | ❌ | No s'hi ha treballat |
 

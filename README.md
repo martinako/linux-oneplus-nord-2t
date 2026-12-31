@@ -25,7 +25,7 @@ It is not an emulator, Termux or a container inside Android. OnePlus' own bootlo
 | Suspend | ✅ | After a minute with the screen off; the power button wakes it. Uses about 5 % of the battery per hour |
 | Battery | ✅ | About 7 hours with the screen on |
 | Charging | ⚠️ | Slow (300 mA), not controlled from Linux |
-| Vibration | ⚠️ | From the command line only |
+| Vibration | ✅ | Standard input force-feedback (`FF_RUMBLE`) and `nord2t-vibrate` |
 | Microphone, automatic rotation, hardware video decoding | ❌ | |
 | Calls, mobile data, cameras, GPS | ❌ | Not worked on |
 
