@@ -12,7 +12,7 @@ One page per component: how it works now, the problems found and their solutions
 | [cpu.md](cpu.md) | Speed, voltage, temperature, idle |
 | [wifi.md](wifi.md) | MT6635 Wi-Fi |
 | [bluetooth.md](bluetooth.md) | MT6635 Bluetooth |
-| [audio.md](audio.md) | Speakers |
+| [audio.md](audio.md) | Speakers and microphone |
 | [battery-charging.md](battery-charging.md) | Fuel gauge, charger, consumption |
 | [suspend.md](suspend.md) | Suspend and the power button |
 | [vibration.md](vibration.md) | Haptic motor |

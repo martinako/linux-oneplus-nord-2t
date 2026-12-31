@@ -26,7 +26,8 @@ No és un emulador, ni Termux, ni un contenidor a dins d'Android. El carregador 
 | Bateria | ✅ | Unes 7 hores amb la pantalla encesa |
 | Càrrega | ⚠️ | Lenta (300 mA) i sense control des de Linux |
 | Vibració | ⚠️ | Només amb una ordre al terminal |
-| Micròfon, gir automàtic, vídeo per maquinari | ❌ | |
+| Micròfon | ✅ | Micròfon principal, visible al PipeWire i als ajustos d'àudio de l'escriptori |
+| Gir automàtic, vídeo per maquinari | ❌ | |
 | Trucades, dades mòbils, càmeres, GPS | ❌ | No s'hi ha treballat |
 
 ## Instal·lació
