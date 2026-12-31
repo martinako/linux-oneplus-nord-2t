@@ -47,6 +47,13 @@ CH rpm -q --quiet gdm firefox zram-generator || CH dnf -y install --setopt=insta
 	pipewire pipewire-alsa pipewire-pulseaudio wireplumber rtkit alsa-utils \
 	bluez NetworkManager NetworkManager-wifi wpa_supplicant wireless-regdb iw \
 	power-profiles-daemon upower python3 fastfetch zram-generator
+CH rpm -q --quiet libcamera libcamera-ipa libcamera-tools pipewire-plugin-libcamera v4l-utils \
+	snapshot gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good pipewire-gstreamer \
+	gcc gcc-c++ meson ninja-build libyaml-devel mesa-libEGL-devel python3-jinja2 python3-pyyaml python3-ply patch curl ||
+	CH dnf -y install --setopt=install_weak_deps=False \
+	libcamera libcamera-ipa libcamera-tools pipewire-plugin-libcamera v4l-utils \
+	snapshot gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good pipewire-gstreamer \
+	gcc gcc-c++ meson ninja-build libyaml-devel mesa-libEGL-devel python3-jinja2 python3-pyyaml python3-ply patch curl
 
 echo "== Hardware: modules, firmware, scripts and services"
 # tar and not cp: in Fedora /usr/local/sbin is a link
@@ -55,11 +62,22 @@ mkdir -p $F/mnt/debian $F/lib/firmware/mediatek/mt6893 $F/usr/local/lib/nord2t
 for f in "$P"/firmware/*; do [ "${f##*/}" = WIFI ] || install -m 644 "$f" $F/lib/firmware/; done
 install -m 600 "$P/firmware/WIFI" $F/lib/firmware/mediatek/mt6893/WIFI
 cp -r --no-preserve=ownership "$P"/modules/* $F/usr/local/lib/nord2t/
+# Optional per-unit IMX766 QSC calibration, extracted from this phone's persist
+# partition into a firmware file (never part of the repo/package).
+if [ -x $F/usr/local/bin/nord2t-camera-qsc ] &&
+	$F/usr/local/bin/nord2t-camera-qsc --root "$F" install; then
+	echo "== IMX766 QSC calibration installed from phone persist"
+else
+	echo "== IMX766 QSC calibration not installed (optional)"
+fi
 # In Debian, only the CPU speed (with its thermal guard), so that building Mesa does not take forever
 install -m 755 $F/usr/local/sbin/nord2t-{cpu,boot} /usr/local/sbin/
 install -m 644 $F/etc/systemd/system/nord2t-cpu.service /etc/systemd/system/
 mkdir -p /usr/local/lib/nord2t; cp -r --no-preserve=ownership "$P"/modules/* /usr/local/lib/nord2t/
 systemctl daemon-reload; systemctl enable -q --now nord2t-cpu.service || true
+
+echo "== libcamera IMX355/IMX766/IMX615 helper"
+CH /usr/local/lib/nord2t/build-libcamera-ipa.sh
 
 echo "== Language, keyboard, time and user"
 cp /etc/hosts $F/etc/hosts
@@ -70,6 +88,7 @@ CH dconf update
 [ ! -e $F/etc/selinux/config ] || sed -i 's/^SELINUX=.*/SELINUX=disabled/' $F/etc/selinux/config
 # The same user, password and /home as in Debian
 CH getent passwd "$U" >/dev/null || CH useradd -M -u 1000 -G wheel -s /bin/bash "$U"
+CH usermod -aG video "$U"
 getent shadow "$U" | cut -d: -f1,2 | CH chpasswd -e
 cp -a /etc/ssh/ssh_host_* $F/etc/ssh/; chown root:root $F/etc/ssh/ssh_host_*; chmod 600 $F/etc/ssh/ssh_host_*_key
 # With a key installed, passwords are no longer needed over the network
@@ -79,7 +98,7 @@ fi
 
 echo "== Services"
 CH systemctl set-default graphical.target
-CH systemctl enable -q nord2t-{usb,wifi,screen,bluetooth,audio,graphics,graphics-ok,cpu,vibrate,fedora-ok}.service nord2t-battery-log.timer \
+CH systemctl enable -q nord2t-{usb,wifi,screen,bluetooth,audio,graphics,graphics-ok,cpu,vibrate,camera,fedora-ok}.service nord2t-battery-log.timer \
 	NetworkManager bluetooth gdm sshd systemd-networkd systemd-resolved serial-getty@ttyGS0
 CH systemctl disable -q systemd-networkd-wait-online NetworkManager-wait-online || true
 # nord2t-screen suspends the phone; the usual way hangs it

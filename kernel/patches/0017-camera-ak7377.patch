@@ -1,0 +1,125 @@
+Subject: media: i2c: ak7375: add AK7377 VCM support and stream-owned power
+
+Add the AK7377 chip definition (12-bit position, standby mode 0x20) and
+let a media pipeline own the lens power while streaming, caching focus
+writes while suspended. The IMX766 uses this for contrast autofocus on
+the Nord 2T.
+
+---
+ drivers/media/i2c/ak7375.c | 55 +++++++++++++++++++++++++++++++++++---
+ 1 file changed, 51 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/media/i2c/ak7375.c b/drivers/media/i2c/ak7375.c
+index 9a2432cea..58fcd0ced 100644
+--- a/drivers/media/i2c/ak7375.c
++++ b/drivers/media/i2c/ak7375.c
+@@ -36,6 +36,14 @@ struct ak73xx_chipdef {
+ 	 * I2C messages.
+ 	 */
+ 	u16 power_delay_us;
++	/* Delay after entering standby before removing power */
++	u16 standby_delay_us;
++	/*
++	 * Power is managed by the stream owner (e.g. a media pipeline that
++	 * powers the lens for the duration of streaming) rather than by
++	 * opening the subdev node. Control writes while suspended are cached.
++	 */
++	bool manual_power;
+ };
+ 
+ static const struct ak73xx_chipdef ak7345_cdef = {
+@@ -65,6 +73,22 @@ static const struct ak73xx_chipdef ak7375_cdef = {
+ 	.power_delay_us	= 10000,
+ };
+ 
++static const struct ak73xx_chipdef ak7377_cdef = {
++	.reg_position	= 0x0,
++	.reg_cont	= 0x2,
++	.shift_pos	= 4,	/* 12 bits position values, need to << 4 */
++	.mode_active	= 0x0,
++	.mode_standby	= 0x20,
++	.has_standby	= true,
++	.focus_pos_max	= 4095,
++	.focus_steps	= 1,
++	.ctrl_steps	= 64,
++	.ctrl_delay_us	= 1000,
++	.power_delay_us	= 10000,
++	.standby_delay_us = 20000,
++	.manual_power	= true,
++};
++
+ static const char * const ak7375_supply_names[] = {
+ 	"vdd",
+ 	"vio",
+@@ -119,11 +143,18 @@ static int ak7375_set_ctrl(struct v4l2_ctrl *ctrl)
+ 	struct ak7375_device *dev_vcm = to_ak7375_vcm(ctrl);
+ 	const struct ak73xx_chipdef *cdef = dev_vcm->cdef;
+ 
+-	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE)
+-		return ak7375_i2c_write(dev_vcm, cdef->reg_position,
+-					ctrl->val << cdef->shift_pos, 2);
++	if (ctrl->id != V4L2_CID_FOCUS_ABSOLUTE)
++		return -EINVAL;
+ 
+-	return -EINVAL;
++	/*
++	 * With manual power management the lens may be suspended; keep the
++	 * control value cached and let resume apply it when streaming starts.
++	 */
++	if (cdef->manual_power && !dev_vcm->active)
++		return 0;
++
++	return ak7375_i2c_write(dev_vcm, cdef->reg_position,
++				ctrl->val << cdef->shift_pos, 2);
+ }
+ 
+ static const struct v4l2_ctrl_ops ak7375_vcm_ctrl_ops = {
+@@ -132,11 +163,21 @@ static const struct v4l2_ctrl_ops ak7375_vcm_ctrl_ops = {
+ 
+ static int ak7375_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+ {
++	struct ak7375_device *ak7375_dev = sd_to_ak7375_vcm(sd);
++
++	if (ak7375_dev->cdef->manual_power)
++		return 0;
++
+ 	return pm_runtime_resume_and_get(sd->dev);
+ }
+ 
+ static int ak7375_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+ {
++	struct ak7375_device *ak7375_dev = sd_to_ak7375_vcm(sd);
++
++	if (ak7375_dev->cdef->manual_power)
++		return 0;
++
+ 	pm_runtime_put(sd->dev);
+ 
+ 	return 0;
+@@ -269,6 +310,9 @@ static int __maybe_unused ak7375_vcm_suspend(struct device *dev)
+ 				       cdef->mode_standby, 1);
+ 		if (ret)
+ 			dev_err(dev, "%s I2C failure: %d\n", __func__, ret);
++		if (cdef->standby_delay_us)
++			usleep_range(cdef->standby_delay_us,
++				     cdef->standby_delay_us + 500);
+ 	}
+ 
+ 	ret = regulator_bulk_disable(ARRAY_SIZE(ak7375_supply_names),
+@@ -309,6 +353,8 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
+ 			       cdef->mode_active, 1);
+ 	if (ret) {
+ 		dev_err(dev, "%s I2C failure: %d\n", __func__, ret);
++		regulator_bulk_disable(ARRAY_SIZE(ak7375_supply_names),
++				       ak7375_dev->supplies);
+ 		return ret;
+ 	}
+ 
+@@ -331,6 +377,7 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
+ static const struct of_device_id ak7375_of_table[] = {
+ 	{ .compatible = "asahi-kasei,ak7345", .data = &ak7345_cdef, },
+ 	{ .compatible = "asahi-kasei,ak7375", .data = &ak7375_cdef, },
++	{ .compatible = "asahi-kasei,ak7377", .data = &ak7377_cdef, },
+ 	{ /* sentinel */ }
+ };
+ MODULE_DEVICE_TABLE(of, ak7375_of_table);

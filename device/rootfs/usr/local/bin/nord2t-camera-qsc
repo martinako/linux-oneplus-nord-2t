@@ -1,0 +1,214 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""Install or toggle optional per-unit IMX766 QSC calibration firmware.
+
+The IMX766 QSC table is 3072 bytes at offset 0x1e30 in the main camera's
+factory EEPROM dump. The kernel driver loads it from
+/usr/lib/firmware/nord2t/imx766-qsc.bin at stream start. Keeping it in a
+firmware file means no per-device calibration lives in the repo or modules.
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+FW_REL = Path("usr/lib/firmware/nord2t")
+FW_NAME = "imx766-qsc.bin"
+FW_DISABLED = FW_NAME + ".disabled"
+EEPROM_IN_PERSIST = "/camera/rear_camera_eeprom_data.bin"
+EEPROM_QSC_OFFSET = 0x1E30
+EEPROM_QSC_VERSION = 0x2A32
+EEPROM_SIZE = 0x8000
+QSC_SIZE = 3072
+
+PERSIST_PARTS = (
+    Path("/dev/disk/by-partlabel/persist"),
+    Path("/dev/block/by-name/persist"),
+)
+PERSIST_FILES = (
+    Path("/mnt/vendor/persist/camera/rear_camera_eeprom_data.bin"),
+    Path("/persist/camera/rear_camera_eeprom_data.bin"),
+)
+
+
+def die(msg):
+    print(f"nord2t-camera-qsc: {msg}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def fw_paths(root):
+    d = root / FW_REL
+    return d, d / FW_NAME, d / FW_DISABLED
+
+
+def is_ext4(path):
+    try:
+        with open(path, "rb") as f:
+            f.seek(1024 + 56)
+            return f.read(2) == b"\x53\xef"
+    except OSError:
+        return False
+
+
+def dump_from_ext4(source, tmpdir):
+    debugfs = shutil.which("debugfs") or "/usr/sbin/debugfs"
+    if not Path(debugfs).is_file():
+        raise OSError("debugfs (e2fsprogs) is required to read the persist partition")
+    out = tmpdir / "rear_camera_eeprom_data.bin"
+    try:
+        proc = subprocess.run(
+            [debugfs, "-R", f"dump {EEPROM_IN_PERSIST} {out}", str(source)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+    except OSError as e:
+        raise OSError(f"cannot run debugfs: {e}") from e
+    if proc.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
+        detail = proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else "no EEPROM file"
+        raise OSError(f"cannot read {EEPROM_IN_PERSIST} from {source}: {detail}")
+    return out.read_bytes()
+
+
+def load_eeprom(source):
+    if source is None:
+        for path in PERSIST_FILES:
+            if path.is_file():
+                return path.read_bytes(), str(path)
+        for path in PERSIST_PARTS:
+            if path.exists():
+                source = str(path)
+                break
+        else:
+            raise OSError("no persist partition or EEPROM dump found; pass the EEPROM/persist image as SOURCE")
+    src = Path(source)
+    if src.is_dir():
+        for rel in (Path("camera/rear_camera_eeprom_data.bin"), Path("rear_camera_eeprom_data.bin")):
+            p = src / rel
+            if p.is_file():
+                return p.read_bytes(), str(p)
+        raise OSError(f"{src}: no camera/rear_camera_eeprom_data.bin")
+    if not src.exists():
+        raise OSError(f"{src}: no such file or device")
+    if is_ext4(src):
+        with tempfile.TemporaryDirectory(prefix="nord2t-qsc-") as td:
+            return dump_from_ext4(src, Path(td)), str(src)
+    try:
+        return src.read_bytes(), str(src)
+    except OSError as e:
+        raise OSError(f"cannot read {src}: {e}") from e
+
+
+def extract_qsc(eeprom):
+    if len(eeprom) != EEPROM_SIZE:
+        raise OSError(
+            f"unexpected EEPROM size ({len(eeprom)} bytes, expected {EEPROM_SIZE}); "
+            "pass the rear_camera_eeprom_data.bin dump or a persist image"
+        )
+    if eeprom[0] in (0x00, 0xFF):
+        raise OSError("not a programmed camera EEPROM image")
+    version = eeprom[EEPROM_QSC_VERSION]
+    if version in (0x00, 0xFF):
+        raise OSError(f"unexpected QSC version byte 0x{version:02x}")
+    qsc = eeprom[EEPROM_QSC_OFFSET:EEPROM_QSC_OFFSET + QSC_SIZE]
+    if not any(qsc) or all(b == 0xFF for b in qsc):
+        raise OSError("QSC region is empty or unprogrammed")
+    return qsc, version
+
+
+def cmd_install(root, source):
+    eeprom, origin = load_eeprom(source)
+    qsc, version = extract_qsc(eeprom)
+    fw_dir, active, disabled = fw_paths(root)
+    tmp = None
+    try:
+        fw_dir.mkdir(parents=True, exist_ok=True)
+        tmp = fw_dir / f".{FW_NAME}.{os.getpid()}"
+        tmp.write_bytes(qsc)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, active)
+        if disabled.exists():
+            disabled.unlink()
+    except OSError as e:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise OSError(f"cannot write {active}: {e} (run as root)") from e
+    print(f"Installed IMX766 QSC calibration from {origin} (QSC version 0x{version:02x})")
+    print(f"Firmware: {active} ({len(qsc)} bytes)")
+    print("Restart the camera stream to apply; use 'off'/'on' for A/B comparison.")
+
+
+def cmd_on(root):
+    _, active, disabled = fw_paths(root)
+    if active.exists():
+        print(f"IMX766 QSC calibration already active: {active}")
+        return
+    if not disabled.exists():
+        die("no disabled calibration file; run 'install' first")
+    try:
+        os.replace(disabled, active)
+    except OSError as e:
+        die(f"cannot enable {active}: {e} (run as root)")
+    print(f"IMX766 QSC calibration enabled: {active}")
+    print("Restart the camera stream to apply.")
+
+
+def cmd_off(root):
+    _, active, disabled = fw_paths(root)
+    if disabled.exists() and not active.exists():
+        print(f"IMX766 QSC calibration already disabled: {disabled}")
+        return
+    if not active.exists():
+        die("no active calibration file; run 'install' first")
+    try:
+        os.replace(active, disabled)
+    except OSError as e:
+        die(f"cannot disable {active}: {e} (run as root)")
+    print(f"IMX766 QSC calibration disabled: {disabled}")
+    print("Restart the camera stream to apply.")
+
+
+def cmd_status(root):
+    _, active, disabled = fw_paths(root)
+    if active.exists():
+        size = active.stat().st_size
+        print(f"IMX766 QSC calibration: active ({active}, {size} bytes)")
+    elif disabled.exists():
+        print(f"IMX766 QSC calibration: disabled ({disabled})")
+    else:
+        print("IMX766 QSC calibration: not installed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", default="/", help="root directory (default: /)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status", help="show calibration state")
+    p_install = sub.add_parser("install", help="extract QSC from the phone's persist/EEPROM dump")
+    p_install.add_argument("source", nargs="?", help="persist partition, persist image, EEPROM dump, or mounted persist directory")
+    sub.add_parser("on", help="enable the installed calibration for the next camera stream")
+    sub.add_parser("off", help="disable the installed calibration for the next camera stream")
+    args = parser.parse_args()
+    root = Path(args.root)
+    try:
+        if args.cmd == "install":
+            cmd_install(root, args.source)
+        elif args.cmd == "on":
+            cmd_on(root)
+        elif args.cmd == "off":
+            cmd_off(root)
+        else:
+            cmd_status(root)
+    except OSError as e:
+        die(str(e))
+
+
+if __name__ == "__main__":
+    main()

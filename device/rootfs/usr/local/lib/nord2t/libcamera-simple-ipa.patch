@@ -1,0 +1,1623 @@
+Subject: libcamera: add Nord 2T contrast AF and clipping-aware AWB
+
+Expose standard libcamera AF/lens controls (AfMode/AfTrigger/AfPause/
+LensPosition, AfState/FocusFoM) for cameras with a lens, meter a cheap
+contrast FoM from subsampled raw green samples every frame, and run a
+bounded coarse/fine contrast AF scan in the simple software IPA
+(IMX766/AK7377, calibrated range 508..3528).
+
+For AWB, track sums and counts of pixels that are neither near black
+nor near saturated in SwIspStats, use those sums for grey-world AWB when
+enough samples are available, and smooth/bound gain changes across stat
+frames.
+
+---
+ .../libcamera/internal/software_isp/contrast_af.h  |  57 ++
+ .../libcamera/internal/software_isp/meson.build    |   1 +
+ .../libcamera/internal/software_isp/software_isp.h |   1 +
+ .../libcamera/internal/software_isp/swisp_stats.h  |  21 +
+ .../libcamera/internal/software_isp/swstats_cpu.h  |  20 +
+ include/libcamera/ipa/soft.mojom                   |   5 +
+ src/ipa/simple/algorithms/awb.cpp                  |  51 +-
+ src/ipa/simple/algorithms/awb.h                    |   3 +
+ src/ipa/simple/soft_simple.cpp                     | 668 +++++++++++++++++++++
+ src/libcamera/pipeline/simple/simple.cpp           |  76 +++
+ src/libcamera/software_isp/debayer_cpu.cpp         |   3 +
+ src/libcamera/software_isp/debayer_egl.cpp         |  31 +-
+ src/libcamera/software_isp/software_isp.cpp        |   3 +
+ src/libcamera/software_isp/swstats_cpu.cpp         | 251 +++++++-
+ 14 files changed, 1163 insertions(+), 28 deletions(-)
+
+diff --git a/include/libcamera/internal/software_isp/contrast_af.h b/include/libcamera/internal/software_isp/contrast_af.h
+new file mode 100644
+index 0000000..7cf9096
+--- /dev/null
++++ b/include/libcamera/internal/software_isp/contrast_af.h
+@@ -0,0 +1,57 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Copyright (C) 2026, Neo <neo@n3o.se>
++ *
++ * Contrast autofocus constants for the IMX766/AK7377 camera lens.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <stdint.h>
++
++namespace libcamera {
++
++namespace contrast_af {
++
++/*
++ * Calibrated AK7377 positions from the IMX766 module EEPROM:
++ * 508 = infinity, 3528 = macro. Position 0 is the powered-down rest
++ * position and must not be used as a focus target.
++ */
++constexpr int32_t kLensMin = 508;
++constexpr int32_t kLensMax = 3528;
++constexpr int32_t kLensDefault = kLensMin;
++
++/*
++ * The phone lens calibration only gives the two DAC endpoints. Expose the
++ * standard LensPosition control in dioptres with a linear approximation over
++ * the calibrated range, using a conservative 10 cm closest focus distance.
++ */
++constexpr float kLensPositionMax = 10.0f;
++
++inline float dacToDioptres(int32_t dac, int32_t min, int32_t max)
++{
++	if (max <= min)
++		return 0.0f;
++
++	dac = std::clamp(dac, min, max);
++	return kLensPositionMax * static_cast<float>(dac - min) /
++	       static_cast<float>(max - min);
++}
++
++inline int32_t dioptresToDac(float dioptres, int32_t min, int32_t max)
++{
++	if (max <= min)
++		return min;
++
++	dioptres = std::clamp(dioptres, 0.0f, kLensPositionMax);
++	float ratio = dioptres / kLensPositionMax;
++	return std::clamp(min + static_cast<int32_t>(std::lround(ratio * (max - min))),
++			  min, max);
++}
++
++} /* namespace contrast_af */
++
++} /* namespace libcamera */
+diff --git a/include/libcamera/internal/software_isp/meson.build b/include/libcamera/internal/software_isp/meson.build
+index df7c3b9..9b40418 100644
+--- a/include/libcamera/internal/software_isp/meson.build
++++ b/include/libcamera/internal/software_isp/meson.build
+@@ -2,6 +2,7 @@
+ 
+ libcamera_internal_headers += files([
+     'benchmark.h',
++    'contrast_af.h',
+     'debayer_params.h',
+     'software_isp.h',
+     'swisp_stats.h',
+diff --git a/include/libcamera/internal/software_isp/software_isp.h b/include/libcamera/internal/software_isp/software_isp.h
+index 4f72dce..d613b66 100644
+--- a/include/libcamera/internal/software_isp/software_isp.h
++++ b/include/libcamera/internal/software_isp/software_isp.h
+@@ -87,6 +87,7 @@ public:
+ 	Signal<uint32_t, uint32_t> ispStatsReady;
+ 	Signal<uint32_t, const ControlList &> metadataReady;
+ 	Signal<const ControlList &> setSensorControls;
++	Signal<int32_t> lensPositionReady;
+ 
+ private:
+ 	void saveIspParams();
+diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
+index d9d0d9b..03adc21 100644
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -27,10 +27,31 @@ struct SwIspStats {
+ 	 *        no statistics were generated for this frame
+ 	 */
+ 	bool valid;
++	/**
++	 * \brief True if the contrast focus metric for this frame is valid
++	 */
++	bool focusValid;
++	/**
++	 * \brief Normalized contrast autofocus figure of merit for this frame
++	 */
++	uint32_t focusFoM;
++	/**
++	 * \brief Mean green value (8-bit) of the focus metering region
++	 */
++	uint32_t focusMean;
+ 	/**
+ 	 * \brief Sums of colour channels of all the sampled pixels
+ 	 */
+ 	RGB<uint64_t> sum_;
++	/**
++	 * \brief Sums of colour channels of pixels that are neither near
++	 *        black nor near saturated, for clipping-robust AWB
++	 */
++	RGB<uint64_t> sumUnclipped_;
++	/**
++	 * \brief Number of pixels included in sumUnclipped_
++	 */
++	uint64_t countUnclipped_;
+ 	/**
+ 	 * \brief Number of bins in the yHistogram
+ 	 */
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index 2d1722b..1df2c7d 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -54,10 +54,12 @@ public:
+ 
+ 	int configure(const StreamConfiguration &inputCfg, unsigned int statsBufferCount = 1,
+ 		      bool raw10LeftAligned = false);
++	void configureFocus(const StreamConfiguration &inputCfg);
+ 	void setWindow(const Rectangle &window);
+ 	void startFrame(uint32_t frame);
+ 	void finishFrame(uint32_t frame, uint32_t bufferId);
+ 	void processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input);
++	void processFocus(uint32_t frame, const uint8_t *raw);
+ 
+ 	void processLine0(uint32_t frame, unsigned int y, const uint8_t *src[], unsigned int statsBufferIndex = 0)
+ 	{
+@@ -126,6 +128,24 @@ private:
+ 	std::vector<SwIspStats> stats_;
+ 	SharedMemObject<SwIspStats> sharedStats_;
+ 	Benchmark bench_;
++
++	/* Contrast autofocus metering over a subsampled central green grid. */
++	enum class FocusFormat {
++		None,
++		Raw8,
++		Raw10LeftAligned,
++		Raw12,
++	};
++
++	bool focusEnabled_;
++	FocusFormat focusFormat_;
++	BayerFormat::Order focusOrder_;
++	unsigned int focusWidth_;
++	unsigned int focusHeight_;
++	unsigned int focusStride_;
++	uint32_t focusFoM_;
++	uint32_t focusMean_;
++	bool focusValid_;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/include/libcamera/ipa/soft.mojom b/include/libcamera/ipa/soft.mojom
+index 77328c5..fb7c15a 100644
+--- a/include/libcamera/ipa/soft.mojom
++++ b/include/libcamera/ipa/soft.mojom
+@@ -10,6 +10,10 @@ import "include/libcamera/ipa/core.mojom";
+ 
+ struct IPAConfigInfo {
+ 	libcamera.ControlInfoMap sensorControls;
++	bool lensPresent;
++	int32 lensMin;
++	int32 lensMax;
++	int32 lensDefault;
+ };
+ 
+ interface IPASoftInterface {
+@@ -33,6 +37,7 @@ interface IPASoftInterface {
+ 
+ interface IPASoftEventInterface {
+ 	setSensorControls(libcamera.ControlList sensorControls);
++	setLensPosition(int32 position);
+ 	setIspParams();
+ 	metadataReady(uint32 frame, libcamera.ControlList metadata);
+ };
+diff --git a/src/ipa/simple/algorithms/awb.cpp b/src/ipa/simple/algorithms/awb.cpp
+index 05155c8..4e94d80 100644
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include "awb.h"
+ 
++#include <algorithm>
++#include <cmath>
+ #include <numeric>
+ #include <stdint.h>
+ 
+@@ -28,6 +30,7 @@ int Awb::configure(IPAContext &context,
+ {
+ 	auto &gains = context.activeState.awb.gains;
+ 	gains = { { 1.0, 1.0, 1.0 } };
++	initialized_ = false;
+ 
+ 	return 0;
+ }
+@@ -65,32 +68,60 @@ void Awb::process(IPAContext &context,
+ 	 */
+ 	const uint64_t nPixels = std::accumulate(
+ 		histogram.begin(), histogram.end(), uint64_t(0));
+-	const uint64_t offset = blackLevel * nPixels;
++	uint64_t nSamples = nPixels;
++	RGB<uint64_t> rawSum = stats->sum_;
++
++	/*
++	 * Prefer sums that exclude near-black and near-saturated pixels; a
++	 * clipped colour channel would otherwise skew grey-world gains and can
++	 * cause large colour swings on bright or high-contrast scenes.
++	 */
++	if (stats->countUnclipped_ >= std::max<uint64_t>(64, nPixels / 16)) {
++		nSamples = stats->countUnclipped_;
++		rawSum = stats->sumUnclipped_;
++	}
++
++	const uint64_t offset = blackLevel * nSamples;
+ 	const uint64_t minValid = 1;
+ 	/*
+ 	 * Make sure the sums are at least minValid, while preventing unsigned
+ 	 * integer underflow.
+ 	 */
+-	const RGB<uint64_t> sum = stats->sum_.max(offset + minValid) - offset;
++	const RGB<uint64_t> sum = rawSum.max(offset + minValid) - offset;
+ 
+ 	/*
+ 	 * Calculate red and blue gains for AWB.
+-	 * Clamp max gain at 4.0, this also avoids 0 division.
++	 * Clamp gains to 0.25..4.0; the upper bound also avoids 0 division.
+ 	 */
+-	auto &gains = context.activeState.awb.gains;
+-	gains = { {
+-		sum.r() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.r(),
+-		1.0,
+-		sum.b() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.b(),
++	RGB<float> rawGains{ {
++		std::clamp(static_cast<float>(sum.g()) / sum.r(), 0.25f, 4.0f),
++		1.0f,
++		std::clamp(static_cast<float>(sum.g()) / sum.b(), 0.25f, 4.0f),
+ 	} };
+ 
++	auto &gains = context.activeState.awb.gains;
++	if (!initialized_) {
++		gains = rawGains;
++		initialized_ = true;
++	} else {
++		/* Smooth changes across stat frames and bound each step. */
++		constexpr float kAlpha = 0.25f;
++		for (unsigned int i = 0; i < 3; i++) {
++			float oldGain = std::clamp(gains[i], 0.25f, 4.0f);
++			float next = oldGain *
++				std::pow(rawGains[i] / oldGain, kAlpha);
++			next = std::clamp(next, oldGain * 0.85f, oldGain * 1.18f);
++			gains[i] = std::clamp(next, 0.25f, 4.0f);
++		}
++	}
++
+ 	RGB<double> rgbGains{ { 1 / gains.r(), 1 / gains.g(), 1 / gains.b() } };
+ 	context.activeState.awb.temperatureK = estimateCCT(rgbGains);
+ 	metadata.set(controls::ColourTemperature, context.activeState.awb.temperatureK);
+ 
+ 	LOG(IPASoftAwb, Debug)
+-		<< "gain R/B: " << gains << "; temperature: "
+-		<< context.activeState.awb.temperatureK;
++		<< "raw R/B: " << rawGains << " -> gain R/B: " << gains
++		<< "; temperature: " << context.activeState.awb.temperatureK;
+ }
+ 
+ REGISTER_IPA_ALGORITHM(Awb, "Awb")
+diff --git a/src/ipa/simple/algorithms/awb.h b/src/ipa/simple/algorithms/awb.h
+index ad993f3..f369d08 100644
+--- a/src/ipa/simple/algorithms/awb.h
++++ b/src/ipa/simple/algorithms/awb.h
+@@ -29,6 +29,9 @@ public:
+ 		     IPAFrameContext &frameContext,
+ 		     const SwIspStats *stats,
+ 		     ControlList &metadata) override;
++
++private:
++	bool initialized_ = false;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/soft_simple.cpp b/src/ipa/simple/soft_simple.cpp
+index 3adbd5f..b0596ad 100644
+--- a/src/ipa/simple/soft_simple.cpp
++++ b/src/ipa/simple/soft_simple.cpp
+@@ -9,6 +9,7 @@
+ #include <chrono>
+ #include <stdint.h>
+ #include <sys/mman.h>
++#include <vector>
+ 
+ #include <linux/v4l2-controls.h>
+ 
+@@ -23,6 +24,7 @@
+ #include <libcamera/ipa/ipa_module_info.h>
+ #include <libcamera/ipa/soft_ipa_interface.h>
+ 
++#include "libcamera/internal/software_isp/contrast_af.h"
+ #include "libcamera/internal/software_isp/debayer_params.h"
+ #include "libcamera/internal/software_isp/swisp_stats.h"
+ #include "libcamera/internal/yaml_parser.h"
+@@ -42,6 +44,33 @@ namespace ipa::soft {
+ /* Maximum number of frame contexts to be held */
+ static constexpr uint32_t kMaxFrameContexts = 16;
+ 
++/*
++ * Bounded contrast autofocus parameters. The AK7377 is driven over a narrow
++ * calibrated DAC range (508..3528); a 9-point coarse sweep followed by a
++ * 5-point fine sweep around the best coarse position takes about 31 frames
++ * (~1.0 s at 30 fps), including lens settling and a 3-frame finalize average.
++ * The initial scan waits for AE to settle (up to 28 frames) so exposure/gain
++ * changes during startup do not skew the focus sweep; worst-case startup
++ * remains under 60 frames at 30 fps.
++ */
++static constexpr unsigned int kAfCoarsePoints = 9;
++static constexpr int kAfFineHalfSteps = 2;
++static constexpr uint32_t kAfSettleFrames = 2;
++static constexpr uint32_t kAfMinSettleFrames = 6;
++static constexpr uint32_t kAfMaxSettleFrames = 28;
++static constexpr uint32_t kAfAeStableFramesRequired = 3;
++static constexpr double kAfExposureStableThreshold = 0.005;
++static constexpr double kAfGainStableThreshold = 0.01;
++static constexpr uint32_t kAfFinalizeSamples = 3;
++static constexpr uint32_t kAfScanTimeoutFrames = 90;
++static constexpr uint32_t kAfMinFocusFoM = 32;
++static constexpr uint32_t kAfMinFocusMean = 20;
++static constexpr uint32_t kAfRescanConfirmFrames = 6;
++static constexpr uint32_t kAfRescanMinBackoff = 30;
++static constexpr uint32_t kAfRescanMaxBackoff = 180;
++static constexpr uint32_t kAfFailedRetryMin = 120;
++static constexpr uint32_t kAfFailedRetryMax = 300;
++
+ class IPASoftSimple : public ipa::soft::IPASoftInterface, public Module
+ {
+ public:
+@@ -73,13 +102,75 @@ protected:
+ 	std::string logPrefix() const override;
+ 
+ private:
++	enum class AfScanPhase {
++		Coarse,
++		Fine,
++		Finalize,
++	};
++
+ 	void updateExposure(double exposureMSV);
+ 
++	void afConfigure(const IPAConfigInfo &configInfo);
++	void afResetSession();
++	void afStart();
++	void afStop();
++	void afHandleControls(const ControlList &controls);
++	void afProcess(uint32_t frame, const SwIspStats *stats, ControlList &metadata,
++		       int32_t exposure, double gain);
++	void afStartScan();
++	void afUpdateScan(uint32_t fom, uint32_t mean);
++	void afFinishScan(bool focused, uint32_t fom, uint32_t mean);
++	void afMoveTo(int32_t position);
++	void afMoveToScanPosition();
++	void afContinuousMonitor(bool focusValid, uint32_t fom, uint32_t mean);
++	void afFillMetadata(ControlList &metadata, uint32_t fom) const;
++	std::vector<int32_t> afBuildCoarsePositions();
++	std::vector<int32_t> afBuildFinePositions(int32_t best) const;
++
+ 	DebayerParams *params_;
+ 	SwIspStats *stats_;
+ 	std::unique_ptr<CameraSensorHelper> camHelper_;
+ 	ControlInfoMap sensorInfoMap_;
+ 
++	/* Contrast autofocus state. */
++	bool afAvailable_ = false;
++	int32_t afLensMin_ = 0;
++	int32_t afLensMax_ = 0;
++	int32_t afLensDefault_ = 0;
++	int32_t afPosition_ = 0;
++	int32_t afMode_ = controls::AfModeContinuous;
++	int32_t afState_ = controls::AfStateIdle;
++	int32_t afPauseState_ = controls::AfPauseStateRunning;
++	bool afPaused_ = false;
++	bool afPauseDeferred_ = false;
++	bool afScanActive_ = false;
++	bool afScanPending_ = false;
++	AfScanPhase afScanPhase_ = AfScanPhase::Coarse;
++	std::vector<int32_t> afScanPositions_;
++	size_t afScanIndex_ = 0;
++	int32_t afCoarseStep_ = 1;
++	uint32_t afIgnoreFrames_ = 0;
++	uint32_t afStreamFrames_ = 0;
++	uint32_t afAeStableFrames_ = 0;
++	int32_t afLastExposure_ = -1;
++	double afLastGain_ = 0.0;
++	uint32_t afFinalizeSamples_ = 0;
++	uint64_t afFinalizeFoMSum_ = 0;
++	uint64_t afFinalizeMeanSum_ = 0;
++	uint32_t afScanFrames_ = 0;
++	uint32_t afScanBestFoM_ = 0;
++	uint32_t afScanBestMean_ = 0;
++	int32_t afScanBestPos_ = 0;
++	uint32_t afFocusedFoM_ = 0;
++	uint32_t afFocusedMean_ = 0;
++	uint32_t afMonitorFoM_ = 0;
++	uint32_t afFailedFoM_ = 0;
++	uint32_t afFailedMean_ = 0;
++	uint32_t afRescanPrevFoM_ = 0;
++	uint32_t afBadFrames_ = 0;
++	uint32_t afRescanWait_ = 0;
++	uint32_t afRescanBackoff_ = kAfRescanMinBackoff;
++
+ 	/* Local parameter storage */
+ 	struct IPAContext context_;
+ };
+@@ -200,6 +291,574 @@ int IPASoftSimple::init(const IPASettings &settings,
+ 	return 0;
+ }
+ 
++void IPASoftSimple::afConfigure(const IPAConfigInfo &configInfo)
++{
++	afAvailable_ = false;
++
++	if (configInfo.lensPresent) {
++		int32_t min = std::max(configInfo.lensMin, contrast_af::kLensMin);
++		int32_t max = std::min(configInfo.lensMax, contrast_af::kLensMax);
++
++		if (max > min) {
++			afAvailable_ = true;
++			afLensMin_ = min;
++			afLensMax_ = max;
++			afLensDefault_ = std::clamp(configInfo.lensDefault, min, max);
++		}
++	}
++
++	afResetSession();
++
++	if (afAvailable_) {
++		LOG(IPASoft, Info)
++			<< "Contrast AF configured: lens range " << afLensMin_
++			<< "-" << afLensMax_ << ", default "
++			<< afLensDefault_;
++	}
++}
++
++void IPASoftSimple::afResetSession()
++{
++	afMode_ = controls::AfModeContinuous;
++	afState_ = controls::AfStateIdle;
++	afPauseState_ = controls::AfPauseStateRunning;
++	afPaused_ = false;
++	afPauseDeferred_ = false;
++	afScanActive_ = false;
++	afScanPending_ = false;
++	afScanPhase_ = AfScanPhase::Coarse;
++	afScanPositions_.clear();
++	afScanIndex_ = 0;
++	afCoarseStep_ = 1;
++	afIgnoreFrames_ = 0;
++	afStreamFrames_ = 0;
++	afAeStableFrames_ = 0;
++	afLastExposure_ = -1;
++	afLastGain_ = 0.0;
++	afFinalizeSamples_ = 0;
++	afFinalizeFoMSum_ = 0;
++	afFinalizeMeanSum_ = 0;
++	afScanFrames_ = 0;
++	afScanBestFoM_ = 0;
++	afScanBestMean_ = 0;
++	afScanBestPos_ = afLensDefault_;
++	afFocusedFoM_ = 0;
++	afFocusedMean_ = 0;
++	afMonitorFoM_ = 0;
++	afFailedFoM_ = 0;
++	afFailedMean_ = 0;
++	afBadFrames_ = 0;
++	afRescanWait_ = 0;
++	afRescanBackoff_ = kAfRescanMinBackoff;
++	afPosition_ = afLensDefault_;
++}
++
++void IPASoftSimple::afStart()
++{
++	if (!afAvailable_)
++		return;
++
++	afScanActive_ = false;
++	afScanPending_ = false;
++	afIgnoreFrames_ = 0;
++	afStreamFrames_ = 0;
++	afAeStableFrames_ = 0;
++	afLastExposure_ = -1;
++	afLastGain_ = 0.0;
++	afFinalizeSamples_ = 0;
++	afFinalizeFoMSum_ = 0;
++	afFinalizeMeanSum_ = 0;
++	afScanFrames_ = 0;
++	afMonitorFoM_ = 0;
++	afPaused_ = false;
++	afPauseDeferred_ = false;
++	afPauseState_ = controls::AfPauseStateRunning;
++	afBadFrames_ = 0;
++	afRescanWait_ = 0;
++	afRescanBackoff_ = kAfRescanMinBackoff;
++
++	if (afMode_ == controls::AfModeContinuous) {
++		afState_ = controls::AfStateScanning;
++		afScanPending_ = true;
++	} else {
++		afState_ = controls::AfStateIdle;
++	}
++
++	LOG(IPASoft, Info)
++		<< "Contrast AF started: mode " << afMode_ << ", position "
++		<< contrast_af::dacToDioptres(afPosition_, afLensMin_, afLensMax_)
++		<< " D";
++}
++
++void IPASoftSimple::afStop()
++{
++	if (!afAvailable_)
++		return;
++
++	afScanActive_ = false;
++	afScanPending_ = false;
++	afIgnoreFrames_ = 0;
++	afStreamFrames_ = 0;
++	afPaused_ = false;
++	afPauseDeferred_ = false;
++	afPauseState_ = controls::AfPauseStateRunning;
++	afState_ = controls::AfStateIdle;
++	afBadFrames_ = 0;
++}
++
++void IPASoftSimple::afMoveTo(int32_t position)
++{
++	position = std::clamp(position, afLensMin_, afLensMax_);
++	if (position == afPosition_)
++		return;
++
++	afPosition_ = position;
++	setLensPosition.emit(position);
++
++	LOG(IPASoft, Debug)
++		<< "Contrast AF move lens to " << position << " ("
++		<< contrast_af::dacToDioptres(position, afLensMin_, afLensMax_)
++		<< " D)";
++}
++
++std::vector<int32_t> IPASoftSimple::afBuildCoarsePositions()
++{
++	std::vector<int32_t> positions;
++	const int32_t range = afLensMax_ - afLensMin_;
++
++	afCoarseStep_ = std::max(1, range / static_cast<int32_t>(kAfCoarsePoints - 1));
++
++	for (unsigned int i = 0; i < kAfCoarsePoints; i++) {
++		int32_t position = afLensMin_ +
++			static_cast<int32_t>(std::lround(
++				static_cast<double>(range) * i /
++				static_cast<double>(kAfCoarsePoints - 1)));
++		if (positions.empty() || positions.back() != position)
++			positions.push_back(position);
++	}
++
++	return positions;
++}
++
++std::vector<int32_t> IPASoftSimple::afBuildFinePositions(int32_t best) const
++{
++	std::vector<int32_t> positions;
++	const int32_t step = std::max(1, afCoarseStep_ / 2);
++
++	for (int k = -kAfFineHalfSteps; k <= kAfFineHalfSteps; k++) {
++		int32_t position = std::clamp(best + k * step,
++					      afLensMin_, afLensMax_);
++		if (std::find(positions.begin(), positions.end(), position) ==
++		    positions.end())
++			positions.push_back(position);
++	}
++
++	std::sort(positions.begin(), positions.end());
++	return positions;
++}
++
++void IPASoftSimple::afMoveToScanPosition()
++{
++	const int32_t position = afScanPositions_[afScanIndex_];
++
++	if (position != afPosition_) {
++		afMoveTo(position);
++		afIgnoreFrames_ = kAfSettleFrames;
++	} else {
++		afIgnoreFrames_ = 0;
++	}
++}
++
++void IPASoftSimple::afStartScan()
++{
++	afScanPending_ = false;
++	afScanActive_ = true;
++	afScanFrames_ = 0;
++	afScanPhase_ = AfScanPhase::Coarse;
++	afScanPositions_ = afBuildCoarsePositions();
++	afScanIndex_ = 0;
++	afScanBestFoM_ = 0;
++	afScanBestMean_ = 0;
++	afScanBestPos_ = afPosition_;
++	afState_ = controls::AfStateScanning;
++	afBadFrames_ = 0;
++	afIgnoreFrames_ = 0;
++	afFinalizeSamples_ = 0;
++	afFinalizeFoMSum_ = 0;
++	afFinalizeMeanSum_ = 0;
++
++	afMoveToScanPosition();
++
++	LOG(IPASoft, Info)
++		<< "Contrast AF scan start at " << afPosition_ << " ("
++		<< contrast_af::dacToDioptres(afPosition_, afLensMin_, afLensMax_)
++		<< " D)";
++}
++
++void IPASoftSimple::afFinishScan(bool focused, uint32_t fom, uint32_t mean)
++{
++	afScanActive_ = false;
++	afScanPending_ = false;
++	afIgnoreFrames_ = 0;
++	afBadFrames_ = 0;
++
++	if (focused) {
++		afState_ = controls::AfStateFocused;
++		afFocusedFoM_ = fom;
++		afFocusedMean_ = mean;
++		afMonitorFoM_ = afFocusedFoM_;
++
++		if (afRescanPrevFoM_ > 0 &&
++		    afFocusedFoM_ <= afRescanPrevFoM_ +
++					    afRescanPrevFoM_ / 20)
++			afRescanBackoff_ = std::min(
++				std::max(afRescanBackoff_ * 2,
++					 kAfRescanMinBackoff),
++				kAfRescanMaxBackoff);
++		else
++			afRescanBackoff_ = kAfRescanMinBackoff;
++
++		afRescanWait_ = afRescanBackoff_;
++	} else {
++		afState_ = controls::AfStateFailed;
++		afFailedFoM_ = fom;
++		afFailedMean_ = mean;
++
++		const bool textured = afScanBestFoM_ >= kAfMinFocusFoM &&
++				      afScanBestMean_ >= kAfMinFocusMean;
++		if (textured) {
++			/* Likely motion/transient during the scan: retry sooner. */
++			afRescanBackoff_ = std::min(
++				std::max(afRescanBackoff_ * 2,
++					 kAfRescanMinBackoff * 2),
++				kAfRescanMaxBackoff);
++		} else {
++			afRescanBackoff_ = std::min(
++				std::max(afRescanBackoff_ * 2,
++					 kAfFailedRetryMin),
++				kAfFailedRetryMax);
++		}
++		afRescanWait_ = afRescanBackoff_;
++	}
++
++	if (afPaused_ || afPauseDeferred_) {
++		afPauseState_ = controls::AfPauseStatePaused;
++		afPaused_ = true;
++		afPauseDeferred_ = false;
++	} else {
++		afPauseState_ = controls::AfPauseStateRunning;
++	}
++
++	LOG(IPASoft, Info)
++		<< "Contrast AF " << (focused ? "focused" : "failed")
++		<< " at " << afPosition_ << " ("
++		<< contrast_af::dacToDioptres(afPosition_, afLensMin_, afLensMax_)
++		<< " D), FoM " << fom << ", mean " << mean
++		<< ", best FoM " << afScanBestFoM_;
++}
++
++void IPASoftSimple::afUpdateScan(uint32_t fom, uint32_t mean)
++{
++	if (fom > afScanBestFoM_) {
++		afScanBestFoM_ = fom;
++		afScanBestMean_ = mean;
++		afScanBestPos_ = afPosition_;
++	}
++
++	if (afScanPhase_ == AfScanPhase::Finalize) {
++		afFinalizeSamples_++;
++		afFinalizeFoMSum_ += fom;
++		afFinalizeMeanSum_ += mean;
++		if (afFinalizeSamples_ < kAfFinalizeSamples)
++			return;
++
++		const uint32_t avgFoM = afFinalizeFoMSum_ / afFinalizeSamples_;
++		const uint32_t avgMean = afFinalizeMeanSum_ / afFinalizeSamples_;
++		/*
++		 * Require the averaged finalize measurement itself to be
++		 * usable and broadly consistent with the best scan sample.
++		 * A single noisy or motion-blurred scan frame must not leave
++		 * the lens parked at an out-of-focus position, but a transient
++		 * spike during the scan should not reject a usable result.
++		 */
++		const bool consistent =
++			static_cast<uint64_t>(avgFoM) * 8 >= afScanBestFoM_;
++		const bool focused = avgFoM >= kAfMinFocusFoM &&
++				     avgMean >= kAfMinFocusMean &&
++				     consistent;
++		afFinishScan(focused, avgFoM, avgMean);
++		return;
++	}
++
++	if (afScanIndex_ + 1 < afScanPositions_.size()) {
++		afScanIndex_++;
++		afMoveToScanPosition();
++		return;
++	}
++
++	if (afScanPhase_ == AfScanPhase::Coarse) {
++		afScanPhase_ = AfScanPhase::Fine;
++		afScanPositions_ = afBuildFinePositions(afScanBestPos_);
++		afScanIndex_ = 0;
++		afMoveToScanPosition();
++		return;
++	}
++
++	/* Fine sweep done: return to the best position and verify it. */
++	afScanPhase_ = AfScanPhase::Finalize;
++	afScanPositions_.assign(1, afScanBestPos_);
++	afScanIndex_ = 0;
++	afFinalizeSamples_ = 0;
++	afFinalizeFoMSum_ = 0;
++	afFinalizeMeanSum_ = 0;
++	afMoveTo(afScanBestPos_);
++	afIgnoreFrames_ = kAfSettleFrames;
++}
++
++void IPASoftSimple::afContinuousMonitor(bool focusValid, uint32_t fom,
++					uint32_t mean)
++{
++	if (!focusValid || afRescanWait_ > 0)
++		return;
++
++	bool meanChanged = false;
++
++	if (afState_ == controls::AfStateFocused) {
++		if (afMonitorFoM_ == 0)
++			afMonitorFoM_ = fom;
++		else
++			afMonitorFoM_ = (afMonitorFoM_ * 3 + fom + 2) / 4;
++
++		bool degraded = afFocusedFoM_ > 0 &&
++				static_cast<uint64_t>(afMonitorFoM_) * 2 <
++				static_cast<uint64_t>(afFocusedFoM_);
++		if (afFocusedMean_ > 0) {
++			uint32_t lo = std::min(mean, afFocusedMean_);
++			uint32_t hi = std::max(mean, afFocusedMean_);
++			if (lo > 0 &&
++			    static_cast<uint64_t>(hi - lo) * 100 >=
++			    static_cast<uint64_t>(lo) * 40)
++				degraded = true;
++		}
++
++		if (!degraded) {
++			afBadFrames_ = 0;
++			return;
++		}
++
++		if (++afBadFrames_ < kAfRescanConfirmFrames)
++			return;
++
++		LOG(IPASoft, Debug)
++			<< "Contrast AF scene change detected, rescanning";
++		afRescanPrevFoM_ = afFocusedFoM_;
++		afStartScan();
++		return;
++	}
++
++	if (afState_ == controls::AfStateFailed) {
++		bool textured = fom >= kAfMinFocusFoM &&
++				mean >= kAfMinFocusMean;
++
++		if (afFailedMean_ > 0) {
++			uint32_t lo = std::min(mean, afFailedMean_);
++			uint32_t hi = std::max(mean, afFailedMean_);
++			meanChanged = lo > 0 &&
++				      static_cast<uint64_t>(hi - lo) * 100 >=
++				      static_cast<uint64_t>(lo) * 40;
++		}
++
++		if (textured || meanChanged) {
++			LOG(IPASoft, Debug)
++				<< "Contrast AF retrying after failure";
++			afRescanPrevFoM_ = 0;
++			afRescanBackoff_ = kAfRescanMinBackoff;
++			afStartScan();
++		}
++	}
++}
++
++void IPASoftSimple::afHandleControls(const ControlList &controls)
++{
++	if (!afAvailable_)
++		return;
++
++	auto mode = controls.get(controls::AfMode);
++	if (mode && *mode != afMode_) {
++		afMode_ = *mode;
++		afScanActive_ = false;
++		afScanPending_ = false;
++		afIgnoreFrames_ = 0;
++		afStreamFrames_ = 0;
++		afAeStableFrames_ = 0;
++		afLastExposure_ = -1;
++		afLastGain_ = 0.0;
++		afFinalizeSamples_ = 0;
++		afFinalizeFoMSum_ = 0;
++		afFinalizeMeanSum_ = 0;
++		afMonitorFoM_ = 0;
++		afPaused_ = false;
++		afPauseDeferred_ = false;
++		afPauseState_ = controls::AfPauseStateRunning;
++		afBadFrames_ = 0;
++		afRescanWait_ = 0;
++		afRescanBackoff_ = kAfRescanMinBackoff;
++		afRescanPrevFoM_ = 0;
++
++		if (afMode_ == controls::AfModeContinuous) {
++			afState_ = controls::AfStateScanning;
++			afScanPending_ = true;
++		} else {
++			afState_ = controls::AfStateIdle;
++		}
++
++		LOG(IPASoft, Debug)
++			<< "Contrast AF mode set to " << afMode_;
++	}
++
++	auto pause = controls.get(controls::AfPause);
++	if (pause && afMode_ == controls::AfModeContinuous) {
++		if (*pause == controls::AfPauseImmediate) {
++			afPauseState_ = controls::AfPauseStatePaused;
++			afPaused_ = true;
++			afPauseDeferred_ = false;
++		} else if (*pause == controls::AfPauseDeferred) {
++			if (afScanActive_ && !afPaused_) {
++				afPauseState_ = controls::AfPauseStatePausing;
++				afPauseDeferred_ = true;
++			} else {
++				afPauseState_ = controls::AfPauseStatePaused;
++				afPaused_ = true;
++				afPauseDeferred_ = false;
++			}
++		} else if (*pause == controls::AfPauseResume) {
++			afPauseState_ = controls::AfPauseStateRunning;
++			afPaused_ = false;
++			afPauseDeferred_ = false;
++		}
++	}
++
++	auto trigger = controls.get(controls::AfTrigger);
++	if (trigger && afMode_ == controls::AfModeAuto) {
++		if (*trigger == controls::AfTriggerStart) {
++			if (!afScanActive_ && !afScanPending_) {
++				afState_ = controls::AfStateScanning;
++				afScanPending_ = true;
++				afBadFrames_ = 0;
++				afRescanPrevFoM_ = 0;
++			}
++		} else if (*trigger == controls::AfTriggerCancel) {
++			if (afScanActive_ || afScanPending_) {
++				afScanActive_ = false;
++				afScanPending_ = false;
++				afIgnoreFrames_ = 0;
++				afState_ = controls::AfStateIdle;
++			}
++		}
++	}
++
++	auto lensPosition = controls.get(controls::LensPosition);
++	if (lensPosition && afMode_ == controls::AfModeManual) {
++		int32_t dac = contrast_af::dioptresToDac(*lensPosition,
++							afLensMin_, afLensMax_);
++		afState_ = controls::AfStateIdle;
++		afMoveTo(dac);
++		LOG(IPASoft, Debug)
++			<< "Contrast AF manual position "
++			<< *lensPosition << " D -> " << dac;
++	}
++}
++
++void IPASoftSimple::afProcess([[maybe_unused]] uint32_t frame,
++			      const SwIspStats *stats,
++			      ControlList &metadata,
++			      int32_t exposure, double gain)
++{
++	if (!afAvailable_)
++		return;
++
++	const bool focusValid = stats->focusValid;
++	const uint32_t fom = focusValid ? stats->focusFoM : 0;
++	const uint32_t mean = focusValid ? stats->focusMean : 0;
++
++	afStreamFrames_++;
++
++	if (afScanPending_ && !afPaused_) {
++		/*
++		 * Let AE settle before the first scan so exposure/gain changes
++		 * during startup do not skew the focus curve. Wait for a few
++		 * stable frames, with a bounded maximum delay.
++		 */
++		if (afStreamFrames_ >= kAfMinSettleFrames) {
++			if (afLastExposure_ > 0 && afLastGain_ > 0.0) {
++				const double expDiff =
++					std::abs(exposure - afLastExposure_) /
++					std::max(1, std::abs(afLastExposure_));
++				const double gainDiff =
++					std::abs(gain - afLastGain_) /
++					std::max(1.0, afLastGain_);
++
++				if (expDiff <= kAfExposureStableThreshold &&
++				    gainDiff <= kAfGainStableThreshold)
++					afAeStableFrames_++;
++				else
++					afAeStableFrames_ = 0;
++			}
++		}
++
++		afLastExposure_ = exposure;
++		afLastGain_ = gain;
++
++		const bool aeSettled =
++			afStreamFrames_ >= kAfMinSettleFrames &&
++			afAeStableFrames_ >= kAfAeStableFramesRequired;
++
++		if (!aeSettled && afStreamFrames_ < kAfMaxSettleFrames) {
++			afFillMetadata(metadata, fom);
++			return;
++		}
++
++		afStartScan();
++		afFillMetadata(metadata, fom);
++		return;
++	}
++
++	if (afScanActive_ && !afPaused_) {
++		afScanFrames_++;
++
++		if (afScanFrames_ > kAfScanTimeoutFrames) {
++			LOG(IPASoft, Debug) << "Contrast AF scan timeout";
++			afFinishScan(false, fom, mean);
++		} else if (afIgnoreFrames_ > 0) {
++			afIgnoreFrames_--;
++		} else if (focusValid) {
++			afUpdateScan(fom, mean);
++		}
++	} else if (!afScanActive_ && !afPaused_) {
++		if (afRescanWait_ > 0)
++			afRescanWait_--;
++
++		if (afMode_ == controls::AfModeContinuous)
++			afContinuousMonitor(focusValid, fom, mean);
++	}
++
++	afFillMetadata(metadata, fom);
++}
++
++void IPASoftSimple::afFillMetadata(ControlList &metadata, uint32_t fom) const
++{
++	if (!afAvailable_)
++		return;
++
++	metadata.set(controls::LensPosition,
++		     contrast_af::dacToDioptres(afPosition_, afLensMin_,
++						afLensMax_));
++	metadata.set(controls::AfState, afState_);
++	metadata.set(controls::AfPauseState, afPauseState_);
++	metadata.set(controls::FocusFoM,
++		     static_cast<int32_t>(std::min<uint32_t>(fom, 1000000000)));
++}
++
+ int IPASoftSimple::configure(const IPAConfigInfo &configInfo)
+ {
+ 	sensorInfoMap_ = configInfo.sensorControls;
+@@ -212,6 +871,8 @@ int IPASoftSimple::configure(const IPAConfigInfo &configInfo)
+ 	context_.activeState = {};
+ 	context_.frameContexts.clear();
+ 
++	afConfigure(configInfo);
++
+ 	context_.configuration.agc.lineDuration =
+ 		context_.sensorInfo.minLineLength * 1.0s / context_.sensorInfo.pixelRate;
+ 	context_.configuration.agc.exposureMin = exposureInfo.min().get<int32_t>();
+@@ -319,12 +980,15 @@ int IPASoftSimple::configure(const IPAConfigInfo &configInfo)
+ 
+ int IPASoftSimple::start()
+ {
++	afStart();
++
+ 	return 0;
+ }
+ 
+ void IPASoftSimple::stop()
+ {
+ 	context_.frameContexts.clear();
++	afStop();
+ }
+ 
+ void IPASoftSimple::queueRequest(const uint32_t frame, const ControlList &controls)
+@@ -333,6 +997,8 @@ void IPASoftSimple::queueRequest(const uint32_t frame, const ControlList &contro
+ 
+ 	for (const auto &algo : algorithms())
+ 		algo->queueRequest(context_, frame, frameContext, controls);
++
++	afHandleControls(controls);
+ }
+ 
+ void IPASoftSimple::computeParams(const uint32_t frame)
+@@ -361,6 +1027,8 @@ void IPASoftSimple::processStats(const uint32_t frame,
+ 	ControlList metadata(controls::controls);
+ 	for (const auto &algo : algorithms())
+ 		algo->process(context_, frame, frameContext, stats_, metadata);
++	afProcess(frame, stats_, metadata, frameContext.sensor.exposure,
++		  frameContext.sensor.gain);
+ 	metadataReady.emit(frame, metadata);
+ 
+ 	/* Sanity check */
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index a18f47e..c1ac4dd 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -22,6 +22,7 @@
+ #include <vector>
+ 
+ #include <linux/media-bus-format.h>
++#include <linux/v4l2-controls.h>
+ 
+ #include <libcamera/base/log.h>
+ 
+@@ -33,6 +34,7 @@
+ #include <libcamera/stream.h>
+ 
+ #include "libcamera/internal/camera.h"
++#include "libcamera/internal/camera_lens.h"
+ #include "libcamera/internal/camera_manager.h"
+ #include "libcamera/internal/camera_sensor.h"
+ #include "libcamera/internal/camera_sensor_properties.h"
+@@ -44,6 +46,7 @@
+ #include "libcamera/internal/media_device.h"
+ #include "libcamera/internal/pipeline_handler.h"
+ #include "libcamera/internal/request.h"
++#include "libcamera/internal/software_isp/contrast_af.h"
+ #include "libcamera/internal/software_isp/software_isp.h"
+ #include "libcamera/internal/v4l2_subdevice.h"
+ #include "libcamera/internal/v4l2_videodevice.h"
+@@ -373,6 +376,12 @@ public:
+ 	std::unique_ptr<SoftwareIsp> swIsp_;
+ 	SimpleFrames frameInfo_;
+ 
++	/* Focus lens and calibrated VCM range, when a lens is connected. */
++	CameraLens *lens_ = nullptr;
++	int32_t lensMin_ = 0;
++	int32_t lensMax_ = 0;
++	int32_t lensDefault_ = 0;
++
+ private:
+ 	void tryPipeline(unsigned int code, const Size &size);
+ 	static std::vector<const MediaPad *> routedSourcePads(MediaPad *sink);
+@@ -385,6 +394,7 @@ private:
+ 	void ispStatsReady(uint32_t frame, uint32_t bufferId);
+ 	void metadataReady(uint32_t frame, const ControlList &metadata);
+ 	void setSensorControls(const ControlList &sensorControls);
++	void setLensPosition(int32_t position);
+ };
+ 
+ class SimpleCameraConfiguration : public CameraConfiguration
+@@ -580,6 +590,32 @@ SimpleCameraData::SimpleCameraData(SimplePipelineHandler *pipe,
+ 	if (!sensor_)
+ 		return;
+ 
++	CameraLens *lens = sensor_->focusLens();
++	if (lens) {
++		const ControlInfoMap &lensControls = lens->controls();
++		auto it = lensControls.find(V4L2_CID_FOCUS_ABSOLUTE);
++		if (it != lensControls.end()) {
++			int32_t hwMin = it->second.min().get<int32_t>();
++			int32_t hwMax = it->second.max().get<int32_t>();
++
++			lensMin_ = std::max(hwMin, contrast_af::kLensMin);
++			lensMax_ = std::min(hwMax, contrast_af::kLensMax);
++			if (lensMax_ > lensMin_) {
++				lens_ = lens;
++				lensDefault_ = std::clamp(contrast_af::kLensDefault,
++							  lensMin_, lensMax_);
++				LOG(SimplePipeline, Info)
++					<< "Using focus lens '" << lens->model()
++					<< "' with calibrated range "
++					<< lensMin_ << "-" << lensMax_;
++			} else {
++				LOG(SimplePipeline, Warning)
++					<< "Ignoring focus lens with unusable range "
++					<< hwMin << "-" << hwMax;
++			}
++		}
++	}
++
+ 	const CameraSensorProperties::SensorDelays &delays = sensor_->sensorDelays();
+ 	std::unordered_map<uint32_t, DelayedControls::ControlParams> params = {
+ 		{ V4L2_CID_ANALOGUE_GAIN, { delays.gainDelay, false } },
+@@ -642,9 +678,31 @@ int SimpleCameraData::init()
+ 			swIsp_->ispStatsReady.connect(this, &SimpleCameraData::ispStatsReady);
+ 			swIsp_->metadataReady.connect(this, &SimpleCameraData::metadataReady);
+ 			swIsp_->setSensorControls.connect(this, &SimpleCameraData::setSensorControls);
++			swIsp_->lensPositionReady.connect(this, &SimpleCameraData::setLensPosition);
+ 		}
+ 	}
+ 
++	if (lens_ && swIsp_) {
++		ControlInfoMap::Map ctrlMap(controlInfo_.begin(), controlInfo_.end());
++		ctrlMap[&controls::AfMode] =
++			ControlInfo(controls::AfModeValues, controls::AfModeContinuous);
++		ctrlMap[&controls::AfTrigger] = ControlInfo(controls::AfTriggerValues);
++		ctrlMap[&controls::AfPause] = ControlInfo(controls::AfPauseValues);
++		ctrlMap[&controls::LensPosition] =
++			ControlInfo(0.0f, contrast_af::kLensPositionMax, 0.0f);
++		controlInfo_ = ControlInfoMap(std::move(ctrlMap), controls::controls);
++
++		/*
++		 * Cache the calibrated default position in the lens subdev before
++		 * streaming starts; the stream owner powers the lens on start and
++		 * applies this position on resume.
++		 */
++		lens_->setFocusPosition(lensDefault_);
++		LOG(SimplePipeline, Info)
++			<< "Contrast autofocus enabled on '" << lens_->model()
++			<< "'";
++	}
++
+ 	video_ = pipe->video(entities_.back().entity);
+ 	ASSERT(video_);
+ 
+@@ -1149,6 +1207,20 @@ void SimpleCameraData::metadataReady(uint32_t frame, const ControlList &metadata
+ 	tryCompleteRequest(info->request);
+ }
+ 
++void SimpleCameraData::setLensPosition(int32_t position)
++{
++	if (!lens_)
++		return;
++
++	position = std::clamp(position, lensMin_, lensMax_);
++	int ret = lens_->setFocusPosition(position);
++	if (ret) {
++		LOG(SimplePipeline, Warning)
++			<< "Failed to set lens position " << position
++			<< ": " << strerror(-ret);
++	}
++}
++
+ void SimpleCameraData::setSensorControls(const ControlList &sensorControls)
+ {
+ 	delayedCtrls_->push(sensorControls);
+@@ -1741,6 +1813,10 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 	} else {
+ 		ipa::soft::IPAConfigInfo configInfo;
+ 		configInfo.sensorControls = data->sensor_->controls();
++		configInfo.lensPresent = !!data->lens_;
++		configInfo.lensMin = data->lensMin_;
++		configInfo.lensMax = data->lensMax_;
++		configInfo.lensDefault = data->lensDefault_;
+ 		return data->swIsp_->configure(inputCfg, outputCfgs, configInfo);
+ 	}
+ }
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index 202a3b3..665de84 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -774,6 +774,7 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
+ 
+ 	if (stats_->configure(convCfg, threads_.size()) != 0)
+ 		return -EINVAL;
++	stats_->configureFocus(inputCfg);
+ 
+ 	const Size &statsPatternSize = stats_->patternSize();
+ 	if (inputConfig_.patternSize.width != statsPatternSize.width ||
+@@ -1381,6 +1382,8 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 
+ 	const uint8_t *inputData = in.planes()[0].data();
+ 
++	stats_->processFocus(frame, inputData);
++
+ 	if (unpackMtkRaw10_) {
+ 		for (unsigned int y = 0; y < unpackHeight_; y++) {
+ 			unpackMtkRaw10Line(inputData + y * rawStride_,
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 8a0a6a2..4543081 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -461,6 +461,7 @@ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+ 	useTwoPass_ = raw10LeftAligned;
+ 	if (stats_->configure(inputCfg, 1, raw10LeftAligned) != 0)
+ 		return -EINVAL;
++	stats_->configureFocus(inputCfg);
+ 
+ 	const Size &stats_pattern_size = stats_->patternSize();
+ 	if (inputConfig_.patternSize.width != stats_pattern_size.width ||
+@@ -901,22 +902,24 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 
+ 	metadata.planes()[0].bytesused = output->planes()[0].length;
+ 
+-	/* Calculate stats for the whole frame */
+-	if (frame % SwStatsCpu::kStatPerNumFrames) {
++	/* Calculate focus metering every frame and AE stats periodically. */
++	if (!inMapped) {
++		/*
++		 * The buffer was directly imported into EGL and thus
++		 * not mapped for texture upload. Do it now for the
++		 * CPU-based focus/stats calculation.
++		 */
++		assert(!inDmaSyncer);
++		inDmaSyncer.emplace(input->planes()[0].fd, DmaSyncer::SyncType::Read);
++		inMapped.emplace(input, MappedFrameBuffer::MapFlag::Read);
++	}
++
++	stats_->processFocus(frame, inMapped->planes()[0].data());
++
++	if (frame % SwStatsCpu::kStatPerNumFrames)
+ 		stats_->finishFrame(frame, 0);
+-	} else {
+-		if (!inMapped) {
+-			/*
+-			 * The buffer was directly imported into EGL and thus
+-			 * not mapped for texture upload. Do it now for the
+-			 * CPU-based stats calculation.
+-			 */
+-			assert(!inDmaSyncer);
+-			inDmaSyncer.emplace(input->planes()[0].fd, DmaSyncer::SyncType::Read);
+-			inMapped.emplace(input, MappedFrameBuffer::MapFlag::Read);
+-		}
++	else
+ 		stats_->processFrame(frame, 0, inMapped.value());
+-	}
+ 	inDmaSyncer.reset();
+ 
+ 	egl_.syncOutput();
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+index c73a16c..1165b67 100644
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -176,6 +176,9 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+ 					    metadataReady.emit(frame, metadata);
+ 				    });
+ 	ipa_->setSensorControls.connect(this, &SoftwareIsp::setSensorCtrls);
++	ipa_->setLensPosition.connect(this, [this](int32_t position) {
++		lensPositionReady.emit(position);
++	});
+ 
+ 	debayer_->moveToThread(&ispWorkerThread_);
+ }
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 96a3eb8..dbeb7ff 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -11,6 +11,9 @@
+ 
+ #include "libcamera/internal/software_isp/swstats_cpu.h"
+ 
++#include <algorithm>
++#include <string.h>
++
+ #include <libcamera/base/log.h>
+ 
+ #include <libcamera/stream.h>
+@@ -160,7 +163,10 @@ namespace libcamera {
+ LOG_DEFINE_CATEGORY(SwStatsCpu)
+ 
+ SwStatsCpu::SwStatsCpu(const CameraManager &cm)
+-	: sharedStats_("softIsp_stats"), bench_(cm, "CPU stats")
++	: sharedStats_("softIsp_stats"), bench_(cm, "CPU stats"),
++	  focusEnabled_(false), focusFormat_(FocusFormat::None),
++	  focusOrder_(BayerFormat::BGGR), focusWidth_(0), focusHeight_(0),
++	  focusStride_(0), focusFoM_(0), focusMean_(0), focusValid_(false)
+ {
+ 	if (!sharedStats_)
+ 		LOG(SwStatsCpu, Error)
+@@ -177,7 +183,11 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+                                           \
+ 	uint64_t sumR = 0;                \
+ 	uint64_t sumG = 0;                \
+-	uint64_t sumB = 0;
++	uint64_t sumB = 0;                \
++	uint64_t sumUR = 0;               \
++	uint64_t sumUG = 0;               \
++	uint64_t sumUB = 0;               \
++	uint64_t countU = 0;
+ 
+ #define SWSTATS_ACCUMULATE_LINE_STATS(div) \
+ 	sumR += r;                         \
+@@ -187,12 +197,25 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 	yVal = r * kRedYMul;               \
+ 	yVal += g * kGreenYMul;            \
+ 	yVal += b * kBlueYMul;             \
+-	stats.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++;
++	stats.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++; \
++                                           \
++	if ((r) / (div) >= 24 && (r) / (div) <= 235 && \
++	    (g) / (div) >= 24 && (g) / (div) <= 235 && \
++	    (b) / (div) >= 24 && (b) / (div) <= 235) { \
++		sumUR += r;                \
++		sumUG += g;                \
++		sumUB += b;                \
++		countU++;                  \
++	}
+ 
+ #define SWSTATS_FINISH_LINE_STATS() \
+ 	stats.sum_.r() += sumR;     \
+ 	stats.sum_.g() += sumG;     \
+-	stats.sum_.b() += sumB;
++	stats.sum_.b() += sumB;     \
++	stats.sumUnclipped_.r() += sumUR; \
++	stats.sumUnclipped_.g() += sumUG; \
++	stats.sumUnclipped_.b() += sumUB; \
++	stats.countUnclipped_ += countU;
+ 
+ void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats)
+ {
+@@ -417,6 +440,8 @@ void SwStatsCpu::startFrame(uint32_t frame)
+ 
+ 	for (auto &s : stats_) {
+ 		s.sum_ = RGB<uint64_t>({ 0, 0, 0 });
++		s.sumUnclipped_ = RGB<uint64_t>({ 0, 0, 0 });
++		s.countUnclipped_ = 0;
+ 		s.yHistogram.fill(0);
+ 	}
+ }
+@@ -434,17 +459,25 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ 
+ 	if (valid) {
+ 		sharedStats_->sum_ = RGB<uint64_t>({ 0, 0, 0 });
++		sharedStats_->sumUnclipped_ = RGB<uint64_t>({ 0, 0, 0 });
++		sharedStats_->countUnclipped_ = 0;
+ 		sharedStats_->yHistogram.fill(0);
+ 		for (const auto &s : stats_) {
+ 			sharedStats_->sum_ += s.sum_;
++			sharedStats_->sumUnclipped_ += s.sumUnclipped_;
++			sharedStats_->countUnclipped_ += s.countUnclipped_;
+ 			for (unsigned int j = 0; j < SwIspStats::kYHistogramSize; j++)
+ 				sharedStats_->yHistogram[j] += s.yHistogram[j];
+ 		}
+ 
+ 		sharedStats_->sum_ >>= sumShift_;
++		sharedStats_->sumUnclipped_ >>= sumShift_;
+ 	}
+ 
+ 	sharedStats_->valid = valid;
++	sharedStats_->focusValid = focusValid_;
++	sharedStats_->focusFoM = focusFoM_;
++	sharedStats_->focusMean = focusMean_;
+ 	statsReady.emit(frame, bufferId);
+ }
+ 
+@@ -562,6 +595,216 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
+ 	return -EINVAL;
+ }
+ 
++/**
++ * \brief Configure the cheap contrast autofocus metering pass
++ * \param[in] inputCfg The raw input configuration
++ *
++ * Focus metering samples a small subsampled grid of green pixels in the
++ * central half of the frame on every frame, independently of the AE stats
++ * cadence. Only standard unpacked Bayer formats supported by the CAMSV
++ * capture path (8-bit and CAMSV left-aligned 10-bit) are supported; other
++ * formats leave focus metering disabled.
++ */
++void SwStatsCpu::configureFocus(const StreamConfiguration &inputCfg)
++{
++	focusEnabled_ = false;
++	focusValid_ = false;
++	focusFoM_ = 0;
++	focusMean_ = 0;
++	focusWidth_ = inputCfg.size.width;
++	focusHeight_ = inputCfg.size.height;
++	focusStride_ = inputCfg.stride;
++
++	BayerFormat bayerFormat =
++		BayerFormat::fromPixelFormat(inputCfg.pixelFormat);
++
++	if (bayerFormat.packing != BayerFormat::Packing::None ||
++	    (bayerFormat.order != BayerFormat::BGGR &&
++	     bayerFormat.order != BayerFormat::GBRG &&
++	     bayerFormat.order != BayerFormat::GRBG &&
++	     bayerFormat.order != BayerFormat::RGGB)) {
++		LOG(SwStatsCpu, Debug)
++			<< "Contrast AF focus metering disabled for "
++			<< inputCfg.pixelFormat;
++		return;
++	}
++
++	switch (bayerFormat.bitDepth) {
++	case 8:
++		focusFormat_ = FocusFormat::Raw8;
++		break;
++	case 10:
++		focusFormat_ = FocusFormat::Raw10LeftAligned;
++		break;
++	default:
++		LOG(SwStatsCpu, Debug)
++			<< "Contrast AF focus metering disabled for bit depth "
++			<< bayerFormat.bitDepth;
++		return;
++	}
++
++	if (focusWidth_ < 64 || focusHeight_ < 64 || focusStride_ == 0)
++		return;
++
++	focusOrder_ = bayerFormat.order;
++	focusEnabled_ = true;
++	LOG(SwStatsCpu, Info)
++		<< "Contrast AF focus metering enabled v3 for "
++		<< inputCfg.size << " " << inputCfg.pixelFormat;
++}
++
++/**
++ * \brief Compute the contrast autofocus figure of merit for a frame
++ * \param[in] frame The frame number
++ * \param[in] raw Pointer to the first byte of the raw input frame
++ *
++ * Green samples are taken on a subsampled grid in the central two thirds of
++ * the frame, averaged over 2x2 neighbouring blocks to suppress sensor noise,
++ * and then compared with their horizontal and vertical neighbours. The squared
++ * gradients are normalized by the mean green level so exposure/gain changes
++ * during the scan do not dominate the result. The result is scaled by 16 to
++ * preserve resolution on low-contrast scenes.
++ */
++void SwStatsCpu::processFocus([[maybe_unused]] uint32_t frame, const uint8_t *raw)
++{
++	static constexpr unsigned int kMaxFocusCols = 256;
++	static constexpr unsigned int kMaxFocusRows = 192;
++	static constexpr uint32_t kFocusNoiseFloor = 1;
++	/* CAMSV 10-bit black level 64 scaled to 8 bits, used for metering only. */
++	static constexpr uint32_t kFocusBlackLevel = 16;
++
++	focusValid_ = false;
++	focusFoM_ = 0;
++	focusMean_ = 0;
++
++	if (!focusEnabled_ || !raw)
++		return;
++
++	const unsigned int roiWidth = (focusWidth_ * 2 / 3) & ~1u;
++	const unsigned int roiHeight = (focusHeight_ * 2 / 3) & ~1u;
++	const unsigned int roiX = ((focusWidth_ - roiWidth) / 2) & ~1u;
++	const unsigned int roiY = ((focusHeight_ - roiHeight) / 2) & ~1u;
++	const unsigned int blocksX = roiWidth / 2;
++	const unsigned int blocksY = roiHeight / 2;
++
++	if (!blocksX || !blocksY)
++		return;
++
++	const unsigned int stepX = std::max(1u, (blocksX + kMaxFocusCols - 1) /
++						 kMaxFocusCols);
++	const unsigned int stepY = std::max(1u, (blocksY + kMaxFocusRows - 1) /
++						 kMaxFocusRows);
++	const unsigned int cols = (blocksX + stepX - 1) / stepX;
++	const unsigned int rows = (blocksY + stepY - 1) / stepY;
++
++	if (!cols || cols > kMaxFocusCols || rows > kMaxFocusRows)
++		return;
++
++	const bool mainDiagonal = focusOrder_ == BayerFormat::GRBG ||
++				  focusOrder_ == BayerFormat::GBRG;
++
++	auto greenAt = [&](unsigned int blockX, unsigned int blockY) -> uint32_t {
++		const unsigned int x = blockX * 2;
++		const unsigned int y = blockY * 2;
++		uint32_t p00, p01, p10, p11;
++
++		auto subtractBlack = [](uint32_t value) -> uint32_t {
++			return value > kFocusBlackLevel ? value - kFocusBlackLevel : 0;
++		};
++
++		if (focusFormat_ == FocusFormat::Raw8) {
++			const uint8_t *line0 = raw + y * focusStride_ + x;
++			const uint8_t *line1 = line0 + focusStride_;
++			p00 = subtractBlack(line0[0]);
++			p01 = subtractBlack(line0[1]);
++			p10 = subtractBlack(line1[0]);
++			p11 = subtractBlack(line1[1]);
++		} else {
++			const uint16_t *line0 = reinterpret_cast<const uint16_t *>(raw + y * focusStride_) + x;
++			const uint16_t *line1 = reinterpret_cast<const uint16_t *>(raw + (y + 1) * focusStride_) + x;
++			/* CAMSV unpacked 10-bit samples are left-aligned by 4 bits. */
++			p00 = subtractBlack(line0[0] >> 6);
++			p01 = subtractBlack(line0[1] >> 6);
++			p10 = subtractBlack(line1[0] >> 6);
++			p11 = subtractBlack(line1[1] >> 6);
++		}
++
++		if (mainDiagonal)
++			return (p00 + p11 + 1) / 2;
++		else
++			return (p01 + p10 + 1) / 2;
++	};
++
++	uint16_t rawPrev[kMaxFocusCols];
++	uint16_t rawCur[kMaxFocusCols];
++	uint16_t smoothPrev[kMaxFocusCols];
++	uint16_t smoothCur[kMaxFocusCols];
++	uint64_t gradSq = 0;
++	uint64_t valSum = 0;
++	uint64_t rawValSum = 0;
++	uint32_t count = 0;
++	uint32_t rawCount = 0;
++	bool haveSmooth = false;
++
++	const unsigned int blockX0 = roiX / 2;
++	const unsigned int blockY0 = roiY / 2;
++
++	auto addGradient = [&](uint32_t diff) {
++		if (diff > kFocusNoiseFloor) {
++			diff -= kFocusNoiseFloor;
++			gradSq += static_cast<uint64_t>(diff) * diff;
++		}
++	};
++
++	for (unsigned int ry = 0; ry < rows; ry++) {
++		const unsigned int blockY = blockY0 + ry * stepY;
++
++		for (unsigned int rx = 0; rx < cols; rx++) {
++			const unsigned int blockX = blockX0 + rx * stepX;
++			const uint16_t value = static_cast<uint16_t>(greenAt(blockX, blockY));
++
++			rawCur[rx] = value;
++			rawValSum += value + kFocusBlackLevel;
++			rawCount++;
++		}
++
++		if (ry > 0) {
++			for (unsigned int rx = 0; rx < cols; rx++) {
++				const unsigned int rx1 = std::min(rx + 1, cols - 1);
++				const uint32_t sum = rawPrev[rx] + rawPrev[rx1] +
++						     rawCur[rx] + rawCur[rx1];
++				const uint16_t value = (sum + 2) / 4;
++
++				smoothCur[rx] = value;
++				valSum += value;
++				count++;
++
++				if (rx > 0)
++					addGradient(std::abs(static_cast<int>(value) - smoothCur[rx - 1]));
++
++				if (haveSmooth)
++					addGradient(std::abs(static_cast<int>(value) - smoothPrev[rx]));
++			}
++
++			memcpy(smoothPrev, smoothCur, cols * sizeof(smoothPrev[0]));
++			haveSmooth = true;
++		}
++
++		memcpy(rawPrev, rawCur, cols * sizeof(rawPrev[0]));
++	}
++
++	if (!count || !rawCount || !valSum)
++		return;
++
++	const uint64_t mean = valSum / count;
++	const uint64_t denominator = valSum * mean;
++
++	focusMean_ = static_cast<uint32_t>(rawValSum / rawCount);
++	focusFoM_ = denominator ? static_cast<uint32_t>(
++		std::min<uint64_t>((gradSq * 32768) / denominator, 1000000)) : 0;
++	focusValid_ = true;
++}
++
+ /**
+  * \brief Specify window coordinates over which to gather statistics
+  * \param[in] window The window object.

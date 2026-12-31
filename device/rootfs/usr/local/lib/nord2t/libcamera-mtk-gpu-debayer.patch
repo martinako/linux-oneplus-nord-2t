@@ -1,0 +1,1402 @@
+Subject: libcamera: add MT6893 GPU debayer, denoise and ISP library hook
+
+Support the MT6893 CAMSV out_mode=2 left-aligned 16-bit RAW10 input in
+the EGL/GPU debayer (two-channel RG texture and shader decode), add a
+second-pass GPU edge-preserving denoise matching the CPU pass, fix
+SwStatsCpu for the left-aligned samples, and share live tuning overrides
+between CPU and GPU debayer paths.
+
+Also snap GPU debayer sampling to exact input texel centres and steps so
+scaled output rows/columns on texel boundaries cannot mix Bayer parity
+(previously seen as two pink lines on IMX766).
+
+Load /usr/local/lib/nord2t/libnord2t-isp.so from DebayerEGL after the
+debayer pass and let it render the final frame on the current EGL
+context/FBO. Missing or failing libraries fall back to the existing
+built-in GPU denoise pass. Also pass the clamped AGC analogue gain in
+DebayerParams so noise reduction can scale with sensor gain.
+
+---
+ .../internal/software_isp/debayer_params.h         |   1 +
+ .../libcamera/internal/software_isp/swstats_cpu.h  |   4 +-
+ src/ipa/simple/algorithms/agc.cpp                  |   9 +
+ src/ipa/simple/algorithms/agc.h                    |   4 +
+ src/libcamera/shaders/bayer_unpacked.frag          |  54 +++-
+ src/libcamera/shaders/denoise.frag                 |  78 ++++++
+ src/libcamera/shaders/meson.build                  |   1 +
+ src/libcamera/software_isp/debayer.cpp             | 236 ++++++++++++++++
+ src/libcamera/software_isp/debayer.h               |  34 +++
+ src/libcamera/software_isp/debayer_cpu.cpp         | 231 ----------------
+ src/libcamera/software_isp/debayer_cpu.h           |  34 ---
+ src/libcamera/software_isp/debayer_egl.cpp         | 306 ++++++++++++++++++++-
+ src/libcamera/software_isp/debayer_egl.h           |  14 +
+ src/libcamera/software_isp/swstats_cpu.cpp         |  38 ++-
+ 14 files changed, 750 insertions(+), 294 deletions(-)
+
+diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+index 6772b43..1e3509d 100644
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -25,6 +25,7 @@ struct DebayerParams {
+ 	float gamma = 1.0;
+ 	float contrastExp = 1.0;
+ 	RGB<float> gains = RGB<float>({ 1.0, 1.0, 1.0 });
++	float analogueGain = 1.0;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index 5518709..2d1722b 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -52,7 +52,8 @@ public:
+ 
+ 	const Size &patternSize() { return patternSize_; }
+ 
+-	int configure(const StreamConfiguration &inputCfg, unsigned int statsBufferCount = 1);
++	int configure(const StreamConfiguration &inputCfg, unsigned int statsBufferCount = 1,
++		      bool raw10LeftAligned = false);
+ 	void setWindow(const Rectangle &window);
+ 	void startFrame(uint32_t frame);
+ 	void finishFrame(uint32_t frame, uint32_t bufferId);
+@@ -93,6 +94,7 @@ private:
+ 	void statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats);
+ 	/* Bayer 10 bpp unpacked */
+ 	void statsBGGR10Line0(const uint8_t *src[], SwIspStats &stats);
++	void statsBGGR10LeftAlignedLine0(const uint8_t *src[], SwIspStats &stats);
+ 	/* Bayer 12 bpp unpacked */
+ 	void statsBGGR12Line0(const uint8_t *src[], SwIspStats &stats);
+ 	/* Bayer 10 bpp packed */
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index 7787fc6..0675611 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -238,6 +238,15 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
+ 		<< " exp " << exposure << " again " << again;
+ }
+ 
++void Agc::prepare(IPAContext &context,
++		  [[maybe_unused]] const uint32_t frame,
++		  [[maybe_unused]] IPAFrameContext &frameContext,
++		  DebayerParams *params)
++{
++	params->analogueGain = static_cast<float>(
++		std::clamp(context.activeState.agc.again, 1.0, 64.0));
++}
++
+ void Agc::process(IPAContext &context,
+ 		  [[maybe_unused]] const uint32_t frame,
+ 		  IPAFrameContext &frameContext,
+diff --git a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+index 3b8722d..d997487 100644
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -19,6 +19,10 @@ public:
+ 	Agc();
+ 	~Agc() = default;
+ 
++	void prepare(IPAContext &context,
++		     const uint32_t frame,
++		     IPAFrameContext &frameContext,
++		     DebayerParams *params) override;
+ 	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+ 		     const SwIspStats *stats,
+diff --git a/src/libcamera/shaders/bayer_unpacked.frag b/src/libcamera/shaders/bayer_unpacked.frag
+index 10c5e94..ee93e29 100644
+--- a/src/libcamera/shaders/bayer_unpacked.frag
++++ b/src/libcamera/shaders/bayer_unpacked.frag
+@@ -24,6 +24,12 @@ uniform sampler2D       tex_y;
+ varying vec4            center;
+ varying vec4            yCoord;
+ varying vec4            xCoord;
++#if defined(MTK_RAW10)
++uniform vec2            tex_size;
++uniform vec2            tex_step;
++uniform vec2            tex_bayer_first_red;
++uniform float           stride_factor;
++#endif
+ uniform vec3            awb;
+ uniform mat3            ccm;
+ uniform vec3            blacklevel;
+@@ -42,7 +48,24 @@ float apply_contrast(float value)
+ void main(void) {
+     vec3 rgb;
+ 
+-    #if defined(RAW10P)
++    #if defined(MTK_RAW10)
++    /*
++     * MT6893 CAMSV out_mode=2: GL_RG texture holding the two little-endian
++     * bytes of each 16-bit word (R = low byte, G = high byte). The sensor's
++     * 10-bit sample is left-aligned by 4 bits, so the 16-bit word is V << 4.
++     * Normalise V/1024 = (low + high*256) / 16384 to match the 8-bit CPU
++     * path's (V >> 2) / 256 scale and the tuning black level.
++     */
++    #define pixel(p) ((p.g * 256.0 + p.r) * (255.0 / 16384.0))
++    #define fetch(x, y) pixel(texture2D(tex_y, vec2(x, y)).rg)
++    vec2 mtkBase = (floor(center.zw - tex_bayer_first_red) + 0.5) / tex_size;
++    mtkBase.x *= stride_factor;
++    vec2 cc = mtkBase;
++    vec4 xC = cc.x + vec4(-2.0 * tex_step.x, -tex_step.x,
++                          tex_step.x, 2.0 * tex_step.x);
++    vec4 yC = cc.y + vec4(-2.0 * tex_step.y, -tex_step.y,
++                          tex_step.y, 2.0 * tex_step.y);
++    #elif defined(RAW10P)
+     #define pixel(p) p.r / 4.0 + p.g * 64.0
+     #define fetch(x, y) pixel(texture2D(tex_y, vec2(x, y)))
+     #elif defined(RAW12P)
+@@ -50,19 +73,22 @@ void main(void) {
+     #define fetch(x, y) pixel(texture2D(tex_y, vec2(x, y)))
+     #else
+     #define fetch(x, y) texture2D(tex_y, vec2(x, y)).r
++    vec2 cc = center.xy;
++    vec4 xC = xCoord;
++    vec4 yC = yCoord;
+     #endif
+ 
+-    float C = fetch(center.x, center.y); // ( 0, 0)
++    float C = fetch(cc.x, cc.y); // ( 0, 0)
+     const vec4 kC = vec4( 4.0,  6.0,  5.0,  5.0) / 8.0;
+ 
+     // Determine which of four types of pixels we are on.
+     vec2 alternate = mod(floor(center.zw), 2.0);
+ 
+     vec4 Dvec = vec4(
+-        fetch(xCoord[1], yCoord[1]),  // (-1,-1)
+-        fetch(xCoord[1], yCoord[2]),  // (-1, 1)
+-        fetch(xCoord[2], yCoord[1]),  // ( 1,-1)
+-        fetch(xCoord[2], yCoord[2])); // ( 1, 1)
++        fetch(xC[1], yC[1]),  // (-1,-1)
++        fetch(xC[1], yC[2]),  // (-1, 1)
++        fetch(xC[2], yC[1]),  // ( 1,-1)
++        fetch(xC[2], yC[2])); // ( 1, 1)
+ 
+     vec4 PATTERN = (kC.xyz * C).xyzz;
+ 
+@@ -73,16 +99,16 @@ void main(void) {
+     Dvec.x  += Dvec.y;
+ 
+     vec4 value = vec4(
+-        fetch(center.x, yCoord[0]),   // ( 0,-2)
+-        fetch(center.x, yCoord[1]),   // ( 0,-1)
+-        fetch(xCoord[0], center.y),   // (-2, 0)
+-        fetch(xCoord[1], center.y));  // (-1, 0)
++        fetch(cc.x, yC[0]),   // ( 0,-2)
++        fetch(cc.x, yC[1]),   // ( 0,-1)
++        fetch(xC[0], cc.y),   // (-2, 0)
++        fetch(xC[1], cc.y));  // (-1, 0)
+ 
+     vec4 temp = vec4(
+-        fetch(center.x, yCoord[3]),   // ( 0, 2)
+-        fetch(center.x, yCoord[2]),   // ( 0, 1)
+-        fetch(xCoord[3], center.y),   // ( 2, 0)
+-        fetch(xCoord[2], center.y));  // ( 1, 0)
++        fetch(cc.x, yC[3]),   // ( 0, 2)
++        fetch(cc.x, yC[2]),   // ( 0, 1)
++        fetch(xC[3], cc.y),   // ( 2, 0)
++        fetch(xC[2], cc.y));  // ( 1, 0)
+ 
+     // Even the simplest compilers should be able to constant-fold these to
+     // avoid the division.
+diff --git a/src/libcamera/shaders/denoise.frag b/src/libcamera/shaders/denoise.frag
+new file mode 100644
+index 0000000..e9a87d8
+--- /dev/null
++++ b/src/libcamera/shaders/denoise.frag
+@@ -0,0 +1,78 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Copyright (C) 2026, Neo <neo@n3o.se>
++ *
++ * Light edge-preserving 3x3/4-neighbour denoise for the GPU debayer path.
++ *
++ * Mirrors DebayerCpu's MT6893 denoise pass: average the centre pixel with
++ * its four axis neighbours when their luma is within denoise_threshold,
++ * then blend that average with the centre by denoise_strength.
++ */
++
++#ifdef GL_ES
++precision highp float;
++#endif
++
++varying vec2 textureOut;
++
++uniform sampler2D tex_y;
++uniform vec2 tex_step;
++uniform float denoise_threshold;
++uniform float denoise_strength;
++
++vec3 fetch_pixel(vec2 uv)
++{
++	return texture2D(tex_y, uv).rgb * 255.0;
++}
++
++float luma(vec3 c)
++{
++	return dot(c, vec3(0.25, 0.5, 0.25));
++}
++
++void main(void)
++{
++	vec2 uv = textureOut;
++	vec3 center = fetch_pixel(uv);
++	float cl = luma(center);
++	vec3 sum = center;
++	float count = 1.0;
++
++	if (uv.x - tex_step.x >= 0.0) {
++		vec3 p = fetch_pixel(uv - vec2(tex_step.x, 0.0));
++		if (abs(luma(p) - cl) <= denoise_threshold) {
++			sum += p;
++			count += 1.0;
++		}
++	}
++	if (uv.x + tex_step.x <= 1.0) {
++		vec3 p = fetch_pixel(uv + vec2(tex_step.x, 0.0));
++		if (abs(luma(p) - cl) <= denoise_threshold) {
++			sum += p;
++			count += 1.0;
++		}
++	}
++	if (uv.y - tex_step.y >= 0.0) {
++		vec3 p = fetch_pixel(uv - vec2(0.0, tex_step.y));
++		if (abs(luma(p) - cl) <= denoise_threshold) {
++			sum += p;
++			count += 1.0;
++		}
++	}
++	if (uv.y + tex_step.y <= 1.0) {
++		vec3 p = fetch_pixel(uv + vec2(0.0, tex_step.y));
++		if (abs(luma(p) - cl) <= denoise_threshold) {
++			sum += p;
++			count += 1.0;
++		}
++	}
++
++	vec3 filtered = sum / count;
++	vec3 rgb = mix(center, filtered, denoise_strength) / 255.0;
++
++#if defined (SWAP_BLUE)
++	gl_FragColor = vec4(rgb.bgr, 1.0);
++#else
++	gl_FragColor = vec4(rgb, 1.0);
++#endif
++}
+diff --git a/src/libcamera/shaders/meson.build b/src/libcamera/shaders/meson.build
+index c409ff9..b279ff9 100644
+--- a/src/libcamera/shaders/meson.build
++++ b/src/libcamera/shaders/meson.build
+@@ -6,6 +6,7 @@ shader_files = files([
+     'bayer_1x_packed.frag',
+     'bayer_unpacked.frag',
+     'bayer_unpacked.vert',
++    'denoise.frag',
+     'identity.vert',
+ ])
+ 
+diff --git a/src/libcamera/software_isp/debayer.cpp b/src/libcamera/software_isp/debayer.cpp
+index 56446f5..f0f15bd 100644
+--- a/src/libcamera/software_isp/debayer.cpp
++++ b/src/libcamera/software_isp/debayer.cpp
+@@ -11,6 +11,15 @@
+ 
+ #include "debayer.h"
+ 
++#include <algorithm>
++#include <cerrno>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <sys/stat.h>
++
++#include <libcamera/base/log.h>
++
+ namespace libcamera {
+ 
+ /**
+@@ -300,4 +309,231 @@ bool Debayer::isStandardBayerOrder(BayerFormat::Order order)
+ 	       order == BayerFormat::GRBG || order == BayerFormat::RGGB;
+ }
+ 
++static constexpr const char *kNord2tTuneFile = "/run/nord2t/camera-tune.conf";
++
++static char *nord2tTrim(char *s)
++{
++	while (*s == ' ' || *s == '\t')
++		s++;
++	char *end = s + strlen(s);
++	while (end > s && (end[-1] == ' ' || end[-1] == '\t' ||
++			   end[-1] == '\r' || end[-1] == '\n'))
++		*--end = '\0';
++	return s;
++}
++
++static bool nord2tParseFloat(const char *s, float *out)
++{
++	char *end;
++	errno = 0;
++	float v = strtof(s, &end);
++	if (end == s || errno || *nord2tTrim(end))
++		return false;
++	*out = v;
++	return true;
++}
++
++/*
++ * Runtime tuning overrides for camera bring-up. A small helper writes
++ * /run/nord2t/camera-tune.conf (key=value lines); this is reloaded while the
++ * camera is streaming so tuning changes apply without rebuilding or
++ * restarting the client. The file is intentionally optional and generic so it
++ * also works for future sensors using the CPU software ISP.
++ */
++void Debayer::pollTuneFile()
++{
++	struct stat st;
++
++	if (stat(kNord2tTuneFile, &st) != 0) {
++		if (tuneLoaded_) {
++			tune_ = TuneOverrides();
++			denoiseThreshold_ = 18;
++			denoiseStrength_ = 256;
++			tuneLoaded_ = false;
++			LOG(Debayer, Info) << "Cleared camera tuning overrides";
++		}
++		return;
++	}
++
++	if (tuneLoaded_ &&
++	    (uint64_t)st.st_ino == tuneIno_ && (int64_t)st.st_size == tuneSize_ &&
++	    (int64_t)st.st_mtim.tv_sec == tuneMtimeSec_ &&
++	    (int64_t)st.st_mtim.tv_nsec == tuneMtimeNsec_)
++		return;
++
++	FILE *file = fopen(kNord2tTuneFile, "r");
++	if (!file)
++		return;
++
++	TuneOverrides t;
++	char line[1024];
++	while (fgets(line, sizeof(line), file)) {
++		char *comment = strchr(line, '#');
++		if (comment)
++			*comment = '\0';
++		char *eq = strchr(line, '=');
++		if (!eq)
++			continue;
++		*eq = '\0';
++		char *key = nord2tTrim(line);
++		char *val = nord2tTrim(eq + 1);
++		if (!*key || !*val)
++			continue;
++
++		float f, ccm[9];
++		if (!strcmp(key, "gamma")) {
++			if (nord2tParseFloat(val, &f)) {
++				t.hasGamma = true;
++				t.gamma = f;
++			}
++		} else if (!strcmp(key, "contrast")) {
++			if (nord2tParseFloat(val, &f)) {
++				t.hasContrast = true;
++				t.contrast = f;
++			}
++		} else if (!strcmp(key, "saturation")) {
++			if (nord2tParseFloat(val, &f)) {
++				t.hasSaturation = true;
++				t.saturation = f;
++			}
++		} else if (!strcmp(key, "ccm_strength")) {
++			if (nord2tParseFloat(val, &f)) {
++				t.hasCcmStrength = true;
++				t.ccmStrength = f;
++			}
++		} else if (!strcmp(key, "blacklevel")) {
++			if (nord2tParseFloat(val, &f)) {
++				t.hasBlackLevel = true;
++				t.blackLevel = f;
++			}
++		} else if (!strcmp(key, "denoise_threshold")) {
++			if (nord2tParseFloat(val, &f)) {
++				t.hasDenoiseThreshold = true;
++				t.denoiseThreshold = f;
++			}
++		} else if (!strcmp(key, "denoise_strength")) {
++			if (nord2tParseFloat(val, &f)) {
++				t.hasDenoiseStrength = true;
++				t.denoiseStrength = f;
++			}
++		} else if (!strcmp(key, "awb_r_scale")) {
++			if (nord2tParseFloat(val, &f)) {
++				t.hasAwbRScale = true;
++				t.awbRScale = f;
++			}
++		} else if (!strcmp(key, "awb_b_scale")) {
++			if (nord2tParseFloat(val, &f)) {
++				t.hasAwbBScale = true;
++				t.awbBScale = f;
++			}
++		} else if (!strcmp(key, "ccm")) {
++			char *cursor = val;
++			bool ok = true;
++			for (unsigned int i = 0; i < 9; i++) {
++				while (*cursor == ' ' || *cursor == '\t' || *cursor == ',')
++					cursor++;
++				char *end;
++				errno = 0;
++				ccm[i] = strtof(cursor, &end);
++				if (end == cursor || errno) {
++					ok = false;
++					break;
++				}
++				cursor = end;
++			}
++			while (*cursor == ' ' || *cursor == '\t' || *cursor == ',')
++				cursor++;
++			if (ok && !*cursor) {
++				t.hasCcm = true;
++				for (unsigned int i = 0; i < 3; i++)
++					for (unsigned int j = 0; j < 3; j++)
++						t.ccm[i][j] = ccm[i * 3 + j];
++			}
++		}
++	}
++	fclose(file);
++
++	auto clampf = [](float v, float lo, float hi) {
++		return std::clamp(v, lo, hi);
++	};
++
++	t.gamma = clampf(t.gamma, 0.1f, 10.0f);
++	t.contrast = clampf(t.contrast, 0.0f, 2.0f);
++	t.saturation = clampf(t.saturation, 0.0f, 2.0f);
++	t.ccmStrength = clampf(t.ccmStrength, 0.0f, 1.0f);
++	t.blackLevel = clampf(t.blackLevel, 0.0f, 255.0f);
++	t.denoiseThreshold = clampf(t.denoiseThreshold, 0.0f, 255.0f);
++	t.denoiseStrength = clampf(t.denoiseStrength, 0.0f, 1.0f);
++	t.awbRScale = clampf(t.awbRScale, 0.25f, 4.0f);
++	t.awbBScale = clampf(t.awbBScale, 0.25f, 4.0f);
++	for (unsigned int i = 0; i < 3; i++)
++		for (unsigned int j = 0; j < 3; j++)
++			t.ccm[i][j] = clampf(t.ccm[i][j], -8.0f, 8.0f);
++
++	tune_ = t;
++	denoiseThreshold_ = t.hasDenoiseThreshold ?
++		static_cast<int>(std::lround(t.denoiseThreshold)) : 18;
++	denoiseStrength_ = t.hasDenoiseStrength ?
++		static_cast<int>(std::lround(t.denoiseStrength * 256.0f)) : 256;
++	tuneLoaded_ = true;
++	tuneIno_ = st.st_ino;
++	tuneSize_ = st.st_size;
++	tuneMtimeSec_ = st.st_mtim.tv_sec;
++	tuneMtimeNsec_ = st.st_mtim.tv_nsec;
++
++	LOG(Debayer, Info) << "Loaded camera tuning overrides from "
++			   << kNord2tTuneFile;
++}
++
++static void nord2tApplySaturation(Matrix<float, 3, 3> &matrix, float saturation)
++{
++	const Matrix<float, 3, 3> rgb2ycbcr{
++		{ 0.256788235294, 0.504129411765, 0.0979058823529,
++		  -0.148223529412, -0.290992156863, 0.439215686275,
++		  0.439215686275, -0.367788235294, -0.0714274509804 }
++	};
++	const Matrix<float, 3, 3> ycbcr2rgb{
++		{ 1.16438356164, 0, 1.59602678571,
++		  1.16438356164, -0.391762290094, -0.812967647235,
++		  1.16438356164, 2.01723214285, 0 }
++	};
++	const Matrix<float, 3, 3> satMatrix{
++		{ 1, 0, 0,
++		  0, saturation, 0,
++		  0, 0, saturation }
++	};
++	matrix = ycbcr2rgb * satMatrix * rgb2ycbcr * matrix;
++}
++
++void Debayer::applyTuneOverrides(DebayerParams &params)
++{
++	if (tune_.hasGamma)
++		params.gamma = 1.0f / tune_.gamma;
++	if (tune_.hasContrast)
++		params.contrastExp = std::tan(std::clamp(
++			tune_.contrast * static_cast<float>(M_PI_4), 0.0f,
++			static_cast<float>(M_PI_2) - 0.00001f));
++	if (tune_.hasBlackLevel)
++		params.blackLevel = RGB<float>(tune_.blackLevel / 255.0f);
++	if (tune_.hasAwbRScale)
++		params.gains.r() *= tune_.awbRScale;
++	if (tune_.hasAwbBScale)
++		params.gains.b() *= tune_.awbBScale;
++
++	Matrix<float, 3, 3> matrix = params.combinedMatrix;
++	if (tune_.hasCcm)
++		matrix = tune_.ccm;
++	if (tune_.hasCcmStrength) {
++		const Matrix<float, 3, 3> identity = Matrix<float, 3, 3>::identity();
++		for (unsigned int i = 0; i < 3; i++)
++			for (unsigned int j = 0; j < 3; j++)
++				matrix[i][j] = identity[i][j] +
++					tune_.ccmStrength * (matrix[i][j] - identity[i][j]);
++	}
++	if (tune_.hasSaturation)
++		nord2tApplySaturation(matrix, tune_.saturation);
++	params.combinedMatrix = matrix;
++}
++
++
+ } /* namespace libcamera */
+diff --git a/src/libcamera/software_isp/debayer.h b/src/libcamera/software_isp/debayer.h
+index 28f1b85..1cfa319 100644
+--- a/src/libcamera/software_isp/debayer.h
++++ b/src/libcamera/software_isp/debayer.h
+@@ -88,6 +88,40 @@ private:
+ protected:
+ 	void dmaSyncBegin(std::vector<DmaSyncer> &dmaSyncers, FrameBuffer *input, FrameBuffer *output);
+ 	static bool isStandardBayerOrder(BayerFormat::Order order);
++
++	struct TuneOverrides {
++		bool hasGamma = false;
++		float gamma = 2.2f;
++		bool hasContrast = false;
++		float contrast = 1.0f;
++		bool hasSaturation = false;
++		float saturation = 1.0f;
++		bool hasCcm = false;
++		Matrix<float, 3, 3> ccm = Matrix<float, 3, 3>::identity();
++		bool hasCcmStrength = false;
++		float ccmStrength = 1.0f;
++		bool hasBlackLevel = false;
++		float blackLevel = 16.0f;
++		bool hasAwbRScale = false;
++		float awbRScale = 1.0f;
++		bool hasAwbBScale = false;
++		float awbBScale = 1.0f;
++		bool hasDenoiseThreshold = false;
++		float denoiseThreshold = 18.0f;
++		bool hasDenoiseStrength = false;
++		float denoiseStrength = 1.0f;
++	};
++	TuneOverrides tune_;
++	bool tuneLoaded_ = false;
++	uint64_t tuneIno_ = 0;
++	int64_t tuneSize_ = -1;
++	int64_t tuneMtimeSec_ = 0;
++	int64_t tuneMtimeNsec_ = 0;
++	int denoiseThreshold_ = 18;
++	int denoiseStrength_ = 256;
++
++	void pollTuneFile();
++	void applyTuneOverrides(DebayerParams &params);
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index 430b6db..202a3b3 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -12,13 +12,8 @@
+ #include "debayer_cpu.h"
+ 
+ #include <algorithm>
+-#include <cerrno>
+-#include <cmath>
+-#include <cstdio>
+-#include <cstring>
+ #include <stdlib.h>
+ #include <sys/ioctl.h>
+-#include <sys/stat.h>
+ #include <utility>
+ 
+ #include <linux/dma-buf.h>
+@@ -35,232 +30,6 @@
+ 
+ namespace libcamera {
+ 
+-static constexpr const char *kNord2tTuneFile = "/run/nord2t/camera-tune.conf";
+-
+-static char *nord2tTrim(char *s)
+-{
+-	while (*s == ' ' || *s == '\t')
+-		s++;
+-	char *end = s + strlen(s);
+-	while (end > s && (end[-1] == ' ' || end[-1] == '\t' ||
+-			   end[-1] == '\r' || end[-1] == '\n'))
+-		*--end = '\0';
+-	return s;
+-}
+-
+-static bool nord2tParseFloat(const char *s, float *out)
+-{
+-	char *end;
+-	errno = 0;
+-	float v = strtof(s, &end);
+-	if (end == s || errno || *nord2tTrim(end))
+-		return false;
+-	*out = v;
+-	return true;
+-}
+-
+-/*
+- * Runtime tuning overrides for camera bring-up. A small helper writes
+- * /run/nord2t/camera-tune.conf (key=value lines); this is reloaded while the
+- * camera is streaming so tuning changes apply without rebuilding or
+- * restarting the client. The file is intentionally optional and generic so it
+- * also works for future sensors using the CPU software ISP.
+- */
+-void DebayerCpu::pollTuneFile()
+-{
+-	struct stat st;
+-
+-	if (stat(kNord2tTuneFile, &st) != 0) {
+-		if (tuneLoaded_) {
+-			tune_ = TuneOverrides();
+-			denoiseThreshold_ = 18;
+-			denoiseStrength_ = 256;
+-			tuneLoaded_ = false;
+-			LOG(Debayer, Info) << "Cleared camera tuning overrides";
+-		}
+-		return;
+-	}
+-
+-	if (tuneLoaded_ &&
+-	    (uint64_t)st.st_ino == tuneIno_ && (int64_t)st.st_size == tuneSize_ &&
+-	    (int64_t)st.st_mtim.tv_sec == tuneMtimeSec_ &&
+-	    (int64_t)st.st_mtim.tv_nsec == tuneMtimeNsec_)
+-		return;
+-
+-	FILE *file = fopen(kNord2tTuneFile, "r");
+-	if (!file)
+-		return;
+-
+-	TuneOverrides t;
+-	char line[1024];
+-	while (fgets(line, sizeof(line), file)) {
+-		char *comment = strchr(line, '#');
+-		if (comment)
+-			*comment = '\0';
+-		char *eq = strchr(line, '=');
+-		if (!eq)
+-			continue;
+-		*eq = '\0';
+-		char *key = nord2tTrim(line);
+-		char *val = nord2tTrim(eq + 1);
+-		if (!*key || !*val)
+-			continue;
+-
+-		float f, ccm[9];
+-		if (!strcmp(key, "gamma")) {
+-			if (nord2tParseFloat(val, &f)) {
+-				t.hasGamma = true;
+-				t.gamma = f;
+-			}
+-		} else if (!strcmp(key, "contrast")) {
+-			if (nord2tParseFloat(val, &f)) {
+-				t.hasContrast = true;
+-				t.contrast = f;
+-			}
+-		} else if (!strcmp(key, "saturation")) {
+-			if (nord2tParseFloat(val, &f)) {
+-				t.hasSaturation = true;
+-				t.saturation = f;
+-			}
+-		} else if (!strcmp(key, "ccm_strength")) {
+-			if (nord2tParseFloat(val, &f)) {
+-				t.hasCcmStrength = true;
+-				t.ccmStrength = f;
+-			}
+-		} else if (!strcmp(key, "blacklevel")) {
+-			if (nord2tParseFloat(val, &f)) {
+-				t.hasBlackLevel = true;
+-				t.blackLevel = f;
+-			}
+-		} else if (!strcmp(key, "denoise_threshold")) {
+-			if (nord2tParseFloat(val, &f)) {
+-				t.hasDenoiseThreshold = true;
+-				t.denoiseThreshold = f;
+-			}
+-		} else if (!strcmp(key, "denoise_strength")) {
+-			if (nord2tParseFloat(val, &f)) {
+-				t.hasDenoiseStrength = true;
+-				t.denoiseStrength = f;
+-			}
+-		} else if (!strcmp(key, "awb_r_scale")) {
+-			if (nord2tParseFloat(val, &f)) {
+-				t.hasAwbRScale = true;
+-				t.awbRScale = f;
+-			}
+-		} else if (!strcmp(key, "awb_b_scale")) {
+-			if (nord2tParseFloat(val, &f)) {
+-				t.hasAwbBScale = true;
+-				t.awbBScale = f;
+-			}
+-		} else if (!strcmp(key, "ccm")) {
+-			char *cursor = val;
+-			bool ok = true;
+-			for (unsigned int i = 0; i < 9; i++) {
+-				while (*cursor == ' ' || *cursor == '\t' || *cursor == ',')
+-					cursor++;
+-				char *end;
+-				errno = 0;
+-				ccm[i] = strtof(cursor, &end);
+-				if (end == cursor || errno) {
+-					ok = false;
+-					break;
+-				}
+-				cursor = end;
+-			}
+-			while (*cursor == ' ' || *cursor == '\t' || *cursor == ',')
+-				cursor++;
+-			if (ok && !*cursor) {
+-				t.hasCcm = true;
+-				for (unsigned int i = 0; i < 3; i++)
+-					for (unsigned int j = 0; j < 3; j++)
+-						t.ccm[i][j] = ccm[i * 3 + j];
+-			}
+-		}
+-	}
+-	fclose(file);
+-
+-	auto clampf = [](float v, float lo, float hi) {
+-		return std::clamp(v, lo, hi);
+-	};
+-
+-	t.gamma = clampf(t.gamma, 0.1f, 10.0f);
+-	t.contrast = clampf(t.contrast, 0.0f, 2.0f);
+-	t.saturation = clampf(t.saturation, 0.0f, 2.0f);
+-	t.ccmStrength = clampf(t.ccmStrength, 0.0f, 1.0f);
+-	t.blackLevel = clampf(t.blackLevel, 0.0f, 255.0f);
+-	t.denoiseThreshold = clampf(t.denoiseThreshold, 0.0f, 255.0f);
+-	t.denoiseStrength = clampf(t.denoiseStrength, 0.0f, 1.0f);
+-	t.awbRScale = clampf(t.awbRScale, 0.25f, 4.0f);
+-	t.awbBScale = clampf(t.awbBScale, 0.25f, 4.0f);
+-	for (unsigned int i = 0; i < 3; i++)
+-		for (unsigned int j = 0; j < 3; j++)
+-			t.ccm[i][j] = clampf(t.ccm[i][j], -8.0f, 8.0f);
+-
+-	tune_ = t;
+-	denoiseThreshold_ = t.hasDenoiseThreshold ?
+-		static_cast<int>(std::lround(t.denoiseThreshold)) : 18;
+-	denoiseStrength_ = t.hasDenoiseStrength ?
+-		static_cast<int>(std::lround(t.denoiseStrength * 256.0f)) : 256;
+-	tuneLoaded_ = true;
+-	tuneIno_ = st.st_ino;
+-	tuneSize_ = st.st_size;
+-	tuneMtimeSec_ = st.st_mtim.tv_sec;
+-	tuneMtimeNsec_ = st.st_mtim.tv_nsec;
+-
+-	LOG(Debayer, Info) << "Loaded camera tuning overrides from "
+-			   << kNord2tTuneFile;
+-}
+-
+-static void nord2tApplySaturation(Matrix<float, 3, 3> &matrix, float saturation)
+-{
+-	const Matrix<float, 3, 3> rgb2ycbcr{
+-		{ 0.256788235294, 0.504129411765, 0.0979058823529,
+-		  -0.148223529412, -0.290992156863, 0.439215686275,
+-		  0.439215686275, -0.367788235294, -0.0714274509804 }
+-	};
+-	const Matrix<float, 3, 3> ycbcr2rgb{
+-		{ 1.16438356164, 0, 1.59602678571,
+-		  1.16438356164, -0.391762290094, -0.812967647235,
+-		  1.16438356164, 2.01723214285, 0 }
+-	};
+-	const Matrix<float, 3, 3> satMatrix{
+-		{ 1, 0, 0,
+-		  0, saturation, 0,
+-		  0, 0, saturation }
+-	};
+-	matrix = ycbcr2rgb * satMatrix * rgb2ycbcr * matrix;
+-}
+-
+-void DebayerCpu::applyTuneOverrides(DebayerParams &params)
+-{
+-	if (tune_.hasGamma)
+-		params.gamma = 1.0f / tune_.gamma;
+-	if (tune_.hasContrast)
+-		params.contrastExp = std::tan(std::clamp(
+-			tune_.contrast * static_cast<float>(M_PI_4), 0.0f,
+-			static_cast<float>(M_PI_2) - 0.00001f));
+-	if (tune_.hasBlackLevel)
+-		params.blackLevel = RGB<float>(tune_.blackLevel / 255.0f);
+-	if (tune_.hasAwbRScale)
+-		params.gains.r() *= tune_.awbRScale;
+-	if (tune_.hasAwbBScale)
+-		params.gains.b() *= tune_.awbBScale;
+-
+-	Matrix<float, 3, 3> matrix = params.combinedMatrix;
+-	if (tune_.hasCcm)
+-		matrix = tune_.ccm;
+-	if (tune_.hasCcmStrength) {
+-		const Matrix<float, 3, 3> identity = Matrix<float, 3, 3>::identity();
+-		for (unsigned int i = 0; i < 3; i++)
+-			for (unsigned int j = 0; j < 3; j++)
+-				matrix[i][j] = identity[i][j] +
+-					tune_.ccmStrength * (matrix[i][j] - identity[i][j]);
+-	}
+-	if (tune_.hasSaturation)
+-		nord2tApplySaturation(matrix, tune_.saturation);
+-	params.combinedMatrix = matrix;
+-}
+-
+ /*
+  * The MT6893 CAMSV PAK RAW10 output is MediaTek's LSB-first 10-bit packed
+  * layout (4 pixels in 5 bytes, 40-bit little-endian bitstream), not MIPI
+diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
+index 8f8ca4c..df7d1d7 100644
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -159,40 +159,6 @@ private:
+ 	bool ccmEnabled_;
+ 	DebayerParams params_;
+ 
+-	struct TuneOverrides {
+-		bool hasGamma = false;
+-		float gamma = 2.2f;
+-		bool hasContrast = false;
+-		float contrast = 1.0f;
+-		bool hasSaturation = false;
+-		float saturation = 1.0f;
+-		bool hasCcm = false;
+-		Matrix<float, 3, 3> ccm = Matrix<float, 3, 3>::identity();
+-		bool hasCcmStrength = false;
+-		float ccmStrength = 1.0f;
+-		bool hasBlackLevel = false;
+-		float blackLevel = 16.0f;
+-		bool hasAwbRScale = false;
+-		float awbRScale = 1.0f;
+-		bool hasAwbBScale = false;
+-		float awbBScale = 1.0f;
+-		bool hasDenoiseThreshold = false;
+-		float denoiseThreshold = 18.0f;
+-		bool hasDenoiseStrength = false;
+-		float denoiseStrength = 1.0f;
+-	};
+-	TuneOverrides tune_;
+-	bool tuneLoaded_ = false;
+-	uint64_t tuneIno_ = 0;
+-	int64_t tuneSize_ = -1;
+-	int64_t tuneMtimeSec_ = 0;
+-	int64_t tuneMtimeNsec_ = 0;
+-	int denoiseThreshold_ = 18;
+-	int denoiseStrength_ = 256;
+-
+-	void pollTuneFile();
+-	void applyTuneOverrides(DebayerParams &params);
+-
+ 	debayerFn debayer0_;
+ 	debayerFn debayer1_;
+ 	debayerFn debayer2_;
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 02651fe..8a0a6a2 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <algorithm>
+ #include <assert.h>
++#include <dlfcn.h>
+ #include <memory>
+ #include <stdlib.h>
+ #include <string>
+@@ -29,6 +30,95 @@
+ 
+ namespace libcamera {
+ 
++namespace {
++
++struct Nord2tIspInput {
++	uint32_t abi_version;
++	uint32_t struct_size;
++	uint32_t width;
++	uint32_t height;
++	uint32_t frame;
++	uint32_t swap_blue;
++	float analogue_gain;
++	float exposure_us;
++};
++
++using Nord2tIspProcessFn = int (*)(unsigned int, const Nord2tIspInput *);
++using Nord2tIspShutdownFn = void (*)(void);
++
++class Nord2tIspLoader
++{
++public:
++	bool ensure()
++	{
++		if (failed_)
++			return false;
++		if (handle_)
++			return true;
++		if (attempted_)
++			return false;
++		attempted_ = true;
++
++		constexpr const char *path = "/usr/local/lib/nord2t/libnord2t-isp.so";
++		handle_ = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++		if (!handle_) {
++			const char *err = dlerror();
++			LOG(Debayer, Info) << "Nord 2T ISP library not loaded: "
++					   << (err ? err : path);
++			failed_ = true;
++			return false;
++		}
++		process_ = reinterpret_cast<Nord2tIspProcessFn>(
++			dlsym(handle_, "nord2t_isp_process"));
++		shutdown_ = reinterpret_cast<Nord2tIspShutdownFn>(
++			dlsym(handle_, "nord2t_isp_shutdown"));
++		if (!process_ || !shutdown_) {
++			LOG(Debayer, Error)
++				<< "Nord 2T ISP library is missing symbols";
++			dlclose(handle_);
++			handle_ = nullptr;
++			process_ = nullptr;
++			shutdown_ = nullptr;
++			failed_ = true;
++			return false;
++		}
++		LOG(Debayer, Info) << "Loaded Nord 2T GPU ISP library";
++		return true;
++	}
++
++	void fail()
++	{
++		failed_ = true;
++	}
++
++	int process(unsigned int texture, const Nord2tIspInput &in) const
++	{
++		return process_(texture, &in);
++	}
++
++	void shutdown() const
++	{
++		if (shutdown_)
++			shutdown_();
++	}
++
++private:
++	bool attempted_ = false;
++	bool failed_ = false;
++	void *handle_ = nullptr;
++	Nord2tIspProcessFn process_ = nullptr;
++	Nord2tIspShutdownFn shutdown_ = nullptr;
++};
++
++Nord2tIspLoader &nord2tIsp()
++{
++	static Nord2tIspLoader loader;
++	return loader;
++}
++
++} /* namespace */
++
++
+ /**
+  * \class DebayerEGL
+  * \brief Class for debayering using an EGL Shader
+@@ -158,7 +248,9 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 
+ 	/*
+ 	 * Tell shaders how to re-order output taking account of how the pixels
+-	 * are actually stored by EGL.
++	 * are actually stored by EGL. With the two-pass MT6893 denoise path the
++	 * first pass writes canonical RGB to the intermediate texture and the
++	 * second pass performs the channel swap into the output buffer.
+ 	 */
+ 	switch (outputFormat) {
+ 	case formats::ARGB8888:
+@@ -166,7 +258,8 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 		break;
+ 	case formats::ABGR8888:
+ 	case formats::XBGR8888:
+-		egl_.pushEnv(shaderEnv, "#define SWAP_BLUE");
++		if (!useTwoPass_)
++			egl_.pushEnv(shaderEnv, "#define SWAP_BLUE");
+ 		break;
+ 	default:
+ 		LOG(Debayer, Error) << "Unsupported output format";
+@@ -221,13 +314,25 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 	case libcamera::formats::SGBRG10_CSI2P:
+ 	case libcamera::formats::SGRBG10_CSI2P:
+ 	case libcamera::formats::SRGGB10_CSI2P:
+-		egl_.pushEnv(shaderEnv, "#define RAW10P");
+ 		if (BayerFormat::fromPixelFormat(inputFormat).packing == BayerFormat::Packing::None) {
++			/*
++			 * MT6893 CAMSV out_mode=2 writes 16-bit little-endian
++			 * samples with the 10-bit value left-aligned by 4
++			 * bits (bits 13:4). Expose the 16-bit words as a
++			 * two-channel 8-bit texture (DRM_FORMAT_RG88, imported
++			 * zero-copy when supported by the EGL implementation and
++			 * otherwise via the mapped-texture fallback) and decode
++			 * them in the fragment shader.
++			 */
++			LOG(Debayer, Info)
++				<< "MediaTek RAW10 GPU debayer enabled (left-aligned 10-bit)";
++			egl_.pushEnv(shaderEnv, "#define MTK_RAW10");
+ 			fragmentShaderData = bayer_unpacked_frag;
+ 			vertexShaderData = bayer_unpacked_vert;
+ 			glFormat_ = GL_RG;
+ 			bytesPerPixel_ = 2;
+ 		} else {
++			egl_.pushEnv(shaderEnv, "#define RAW10P");
+ 			fragmentShaderData = bayer_1x_packed_frag;
+ 			vertexShaderData = identity_vert;
+ 			shaderStridePixels_ = width_;
+@@ -284,6 +389,60 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 	return getShaderVariableLocations();
+ }
+ 
++int DebayerEGL::initDenoiseShader(PixelFormat outputFormat)
++{
++	std::vector<std::string> shaderEnv;
++	GLuint vertexShaderId = 0;
++	GLuint fragmentShaderId = 0;
++
++	egl_.pushEnv(shaderEnv, "#version 100");
++	egl_.pushEnv(shaderEnv, "#extension GL_OES_EGL_image_external: enable");
++
++	switch (outputFormat) {
++	case formats::ARGB8888:
++	case formats::XRGB8888:
++		break;
++	case formats::ABGR8888:
++	case formats::XBGR8888:
++		egl_.pushEnv(shaderEnv, "#define SWAP_BLUE");
++		break;
++	default:
++		LOG(Debayer, Error) << "Unsupported output format";
++		return -EINVAL;
++	}
++
++	if (egl_.compileVertexShader(vertexShaderId, identity_vert, shaderEnv)) {
++		LOG(Debayer, Error) << "Compile denoise vertex shader fail";
++		return -ENODEV;
++	}
++	utils::scope_exit vShaderGuard([&] { glDeleteShader(vertexShaderId); });
++
++	if (egl_.compileFragmentShader(fragmentShaderId, denoise_frag, shaderEnv)) {
++		LOG(Debayer, Error) << "Compile denoise fragment shader fail";
++		return -ENODEV;
++	}
++	utils::scope_exit fShaderGuard([&] { glDeleteShader(fragmentShaderId); });
++
++	if (egl_.linkProgram(denoiseProgramId_, vertexShaderId, fragmentShaderId)) {
++		LOG(Debayer, Error) << "Linking denoise program fail";
++		return -ENODEV;
++	}
++
++	denoiseAttributeVertex_ = glGetAttribLocation(denoiseProgramId_, "vertexIn");
++	denoiseAttributeTexture_ = glGetAttribLocation(denoiseProgramId_, "textureIn");
++	denoiseTextureUniform_ = glGetUniformLocation(denoiseProgramId_, "tex_y");
++	denoiseTexStepUniform_ = glGetUniformLocation(denoiseProgramId_, "tex_step");
++	denoiseThresholdUniform_ = glGetUniformLocation(denoiseProgramId_, "denoise_threshold");
++	denoiseStrengthUniform_ = glGetUniformLocation(denoiseProgramId_, "denoise_strength");
++	denoiseStrideUniform_ = glGetUniformLocation(denoiseProgramId_, "stride_factor");
++	denoiseProjMatrixUniform_ = glGetUniformLocation(denoiseProgramId_, "proj_matrix");
++
++	LOG(Debayer, Info)
++		<< "MediaTek RAW10 GPU denoise enabled (edge-preserving 4-neighbour pass)";
++
++	return 0;
++}
++
+ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+ 			  const std::vector<std::reference_wrapper<const StreamConfiguration>> &outputCfgs,
+ 			  [[maybe_unused]] bool ccmEnabled)
+@@ -291,7 +450,16 @@ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+ 	if (getInputConfig(inputCfg.pixelFormat, inputConfig_) != 0)
+ 		return -EINVAL;
+ 
+-	if (stats_->configure(inputCfg) != 0)
++	/*
++	 * The MT6893 CAMSV unpacked 10-bit formats store the sample left-aligned
++	 * by 4 bits in a 16-bit word; tell the CPU statistics pass so it scales
++	 * samples to 8 bits the same way the GPU shader normalises them.
++	 */
++	BayerFormat bayerFormat = BayerFormat::fromPixelFormat(inputCfg.pixelFormat);
++	bool raw10LeftAligned = bayerFormat.bitDepth == 10 &&
++				bayerFormat.packing == BayerFormat::Packing::None;
++	useTwoPass_ = raw10LeftAligned;
++	if (stats_->configure(inputCfg, 1, raw10LeftAligned) != 0)
+ 		return -EINVAL;
+ 
+ 	const Size &stats_pattern_size = stats_->patternSize();
+@@ -401,8 +569,8 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	GLfloat firstRed[] = { firstRed_x_, firstRed_y_ };
+ 	GLfloat imgSize[] = { (GLfloat)width_,
+ 			      (GLfloat)height_ };
+-	GLfloat Step[] = { static_cast<float>(bytesPerPixel_) / (inputConfig_.stride - 1),
+-			   1.0f / (height_ - 1) };
++	GLfloat Step[] = { static_cast<float>(bytesPerPixel_) / inputConfig_.stride,
++			   1.0f / height_ };
+ 	GLfloat Stride = (GLfloat)width_ / (shaderStridePixels_ / bytesPerPixel_);
+ 	/*
+ 	 * Scale the output size from the native size the algorithm produces for
+@@ -604,7 +772,12 @@ int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const Debaye
+ 	if (!eglImageOut)
+ 		return -ENOMEM;
+ 
+-	egl_.attachTextureToFBO(*eglImageOut);
++	eGLImage *renderTarget = useTwoPass_ ? intermediate_.get() : eglImageOut;
++	if (!renderTarget)
++		return -ENOMEM;
++
++	egl_.useProgram(programId_);
++	egl_.attachTextureToFBO(*renderTarget);
+ 	setShaderVariableValues(*eglImageIn, params);
+ 
+ 	glViewport(0, 0, width_, height_);
+@@ -615,10 +788,92 @@ int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const Debaye
+ 	if (err != GL_NO_ERROR) {
+ 		LOG(eGL, Error) << "Drawing scene fail " << err;
+ 		return -ENODEV;
+-	} else {
+-		egl_.flushOutput();
+ 	}
+ 
++	bool ispDone = false;
++	if (useTwoPass_) {
++		auto &isp = nord2tIsp();
++		if (isp.ensure()) {
++			egl_.attachTextureToFBO(*eglImageOut);
++			Nord2tIspInput in = {};
++			in.abi_version = 1;
++			in.struct_size = sizeof(in);
++			in.width = outputSize_.width;
++			in.height = outputSize_.height;
++			in.swap_blue = outputPixelFormat_ == formats::ABGR8888 ||
++				       outputPixelFormat_ == formats::XBGR8888;
++			in.analogue_gain = params.analogueGain;
++			int ret = isp.process(intermediate_->texture_, in);
++			if (ret == 0) {
++				ispDone = true;
++			} else if (ret < 0) {
++				LOG(Debayer, Error)
++					<< "Nord 2T ISP failed (" << ret
++					<< "), using built-in GPU denoise";
++				isp.fail();
++			}
++		}
++	}
++
++	if (useTwoPass_ && !ispDone) {
++		static const GLfloat vcoordinates[4][2] = {
++			{ -1.0f, -1.0f },
++			{ -1.0f, +1.0f },
++			{ +1.0f, +1.0f },
++			{ +1.0f, -1.0f },
++		};
++		static const GLfloat tcoordinates[4][2] = {
++			{ 0.0f, 0.0f },
++			{ 0.0f, 1.0f },
++			{ 1.0f, 1.0f },
++			{ 1.0f, 0.0f },
++		};
++		static const GLfloat projMatrix[] = {
++			1.0f, 0.0f, 0.0f, 0.0f,
++			0.0f, 1.0f, 0.0f, 0.0f,
++			0.0f, 0.0f, 1.0f, 0.0f,
++			0.0f, 0.0f, 0.0f, 1.0f,
++		};
++		GLfloat texStep[] = {
++			1.0f / outputSize_.width,
++			1.0f / outputSize_.height,
++		};
++
++		egl_.useProgram(denoiseProgramId_);
++		egl_.attachTextureToFBO(*eglImageOut);
++		egl_.activateBindTexture(*intermediate_);
++
++		glEnableVertexAttribArray(denoiseAttributeVertex_);
++		glVertexAttribPointer(denoiseAttributeVertex_, 2, GL_FLOAT, GL_TRUE,
++				      2 * sizeof(GLfloat), vcoordinates);
++		glEnableVertexAttribArray(denoiseAttributeTexture_);
++		glVertexAttribPointer(denoiseAttributeTexture_, 2, GL_FLOAT, GL_TRUE,
++				      2 * sizeof(GLfloat), tcoordinates);
++
++		glUniform1i(denoiseTextureUniform_,
++			    intermediate_->texture_unit_uniform_id_);
++		glUniform2fv(denoiseTexStepUniform_, 1, texStep);
++		glUniform1f(denoiseThresholdUniform_,
++			    static_cast<float>(denoiseThreshold_));
++		glUniform1f(denoiseStrengthUniform_,
++			    denoiseStrength_ / 256.0f);
++		glUniform1f(denoiseStrideUniform_, 1.0f);
++		glUniformMatrix4fv(denoiseProjMatrixUniform_, 1, GL_FALSE,
++				   projMatrix);
++
++		glViewport(0, 0, outputSize_.width, outputSize_.height);
++		glClear(GL_COLOR_BUFFER_BIT);
++		glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
++
++		err = glGetError();
++		if (err != GL_NO_ERROR) {
++			LOG(eGL, Error) << "Denoise pass fail " << err;
++			return -ENODEV;
++		}
++	}
++
++	egl_.flushOutput();
++
+ 	return 0;
+ }
+ 
+@@ -626,6 +881,10 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ {
+ 	bench_.startFrame();
+ 
++	pollTuneFile();
++	DebayerParams tunedParams = params;
++	applyTuneOverrides(tunedParams);
++
+ 	/* Copy metadata from the input buffer */
+ 	FrameMetadata &metadata = output->_d()->metadata();
+ 	metadata.status = input->metadata().status;
+@@ -635,7 +894,7 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	std::optional<MappedFrameBuffer> inMapped;
+ 	std::optional<DmaSyncer> inDmaSyncer;
+ 
+-	if (debayerGPU(input, output, params, &inMapped, &inDmaSyncer)) {
++	if (debayerGPU(input, output, tunedParams, &inMapped, &inDmaSyncer)) {
+ 		LOG(Debayer, Error) << "debayerGPU failed";
+ 		goto error;
+ 	}
+@@ -688,16 +947,41 @@ int DebayerEGL::start()
+ 	if (initBayerShaders(inputPixelFormat_, outputPixelFormat_))
+ 		return -EINVAL;
+ 
++	LOG(Debayer, Debug)
++		<< "GPU debayer samples snapped to input texel centres";
++
++	if (useTwoPass_) {
++		if (initDenoiseShader(outputPixelFormat_))
++			return -EINVAL;
++
++		intermediate_ = std::make_unique<eGLImage>(
++			GL_RGBA, outputSize_.width, outputSize_.height,
++			outputSize_.width * 4, GL_TEXTURE2, 2);
++		egl_.createTexture2D(*intermediate_, nullptr);
++		if (egl_.attachTextureToFBO(*intermediate_))
++			return -ENODEV;
++	}
++
+ 	return 0;
+ }
+ 
+ void DebayerEGL::stop()
+ {
++	intermediate_.reset();
+ 	eglImageOutCache_.clear();
+ 	eglImageInCache_.clear();
+ 
+-	if (programId_)
++	if (nord2tIsp().ensure())
++		nord2tIsp().shutdown();
++
++	if (denoiseProgramId_) {
++		glDeleteProgram(denoiseProgramId_);
++		denoiseProgramId_ = 0;
++	}
++	if (programId_) {
+ 		glDeleteProgram(programId_);
++		programId_ = 0;
++	}
+ }
+ 
+ SizeRange DebayerEGL::sizes(PixelFormat inputFormat, const Size &inputSize)
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index d6223f3..17d0a37 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -65,6 +65,7 @@ private:
+ 	static int getInputConfig(PixelFormat inputFormat, DebayerInputConfig &config);
+ 	static int getOutputConfig(PixelFormat outputFormat, DebayerOutputConfig &config);
+ 	int initBayerShaders(PixelFormat inputFormat, PixelFormat outputFormat);
++	int initDenoiseShader(PixelFormat outputFormat);
+ 	int getShaderVariableLocations();
+ 	void setShaderVariableValues(eGLImage &eGLImageIn, const DebayerParams &params);
+ 	int debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params, std::optional<MappedFrameBuffer> *mappedInputBuffer, std::optional<DmaSyncer> *inputBufferDmaSyncer);
+@@ -76,6 +77,19 @@ private:
+ 	GLuint vertexShaderId_ = 0;
+ 	GLuint fragmentShaderId_ = 0;
+ 	GLuint programId_ = 0;
++	GLuint denoiseProgramId_ = 0;
++
++	/* Second-pass denoise shader parameters */
++	GLint denoiseAttributeVertex_;
++	GLint denoiseAttributeTexture_;
++	GLint denoiseTextureUniform_;
++	GLint denoiseTexStepUniform_;
++	GLint denoiseThresholdUniform_;
++	GLint denoiseStrengthUniform_;
++	GLint denoiseStrideUniform_;
++	GLint denoiseProjMatrixUniform_;
++	bool useTwoPass_ = false;
++	std::unique_ptr<eGLImage> intermediate_;
+ 
+ 	/* Pointer to object representing input texture */
+ 	std::deque<std::pair<SharedFD, std::unique_ptr<eGLImage>>> eglImageInCache_;
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 7fb77ce..96a3eb8 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -245,6 +245,32 @@ void SwStatsCpu::statsBGGR10Line0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
++void SwStatsCpu::statsBGGR10LeftAlignedLine0(const uint8_t *src[], SwIspStats &stats)
++{
++	const uint16_t *src0 = (const uint16_t *)src[1] + window_.x;
++	const uint16_t *src1 = (const uint16_t *)src[2] + window_.x;
++
++	SWSTATS_START_LINE_STATS(uint8_t)
++
++	if (swapLines_)
++		std::swap(src0, src1);
++
++	/* x += 4 sample every other 2x2 block */
++	for (unsigned int x = 0; x < window_.width; x += 4) {
++		/* MT6893 CAMSV stores the 10-bit sample left-aligned by 4 bits. */
++		b = src0[x] >> 6;
++		g = src0[x + 1] >> 6;
++		g2 = src1[x] >> 6;
++		r = src1[x + 1] >> 6;
++
++		g = (g + g2) / 2;
++
++		SWSTATS_ACCUMULATE_LINE_STATS(1)
++	}
++
++	SWSTATS_FINISH_LINE_STATS()
++}
++
+ void SwStatsCpu::statsBGGR12Line0(const uint8_t *src[], SwIspStats &stats)
+ {
+ 	const uint16_t *src0 = (const uint16_t *)src[1] + window_.x;
+@@ -465,7 +491,8 @@ int SwStatsCpu::setupStandardBayerOrder(BayerFormat::Order order)
+  *
+  * \return 0 on success, a negative errno value on failure
+  */
+-int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int statsBufferCount)
++int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int statsBufferCount,
++			  bool raw10LeftAligned)
+ {
+ 	stride_ = inputCfg.stride;
+ 	stats_.resize(statsBufferCount);
+@@ -482,8 +509,13 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
+ 			sumShift_ = 0;
+ 			return 0;
+ 		case 10:
+-			stats0_ = &SwStatsCpu::statsBGGR10Line0;
+-			sumShift_ = 2;
++			if (raw10LeftAligned) {
++				stats0_ = &SwStatsCpu::statsBGGR10LeftAlignedLine0;
++				sumShift_ = 0;
++			} else {
++				stats0_ = &SwStatsCpu::statsBGGR10Line0;
++				sumShift_ = 2;
++			}
+ 			return 0;
+ 		case 12:
+ 			stats0_ = &SwStatsCpu::statsBGGR12Line0;

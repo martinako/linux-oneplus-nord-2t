@@ -19,6 +19,7 @@ One page per component: how it works now, the problems found and their solutions
 | [desktop.md](desktop.md) | GNOME on a 6.4" touchscreen |
 | [firmware.md](firmware.md) | Files from the manufacturer that you must extract yourself |
 | [development.md](development.md) | Repository layout, kernel patches, debugging |
+| [camera.md](camera.md) | Camera bring-up notes (MT6893 sensors, libcamera/GPU ISP, AF, docs) |
 | [history.md](history.md) | How the port was made, from the first audit to Fedora ([català](historia.ca.md)) |
 
 Everything was measured on **one** phone. *Hypothesis* marks what is a guess and not a measurement.

@@ -11,3 +11,9 @@
 0011-cpu-throttling.patch
 0012-cpuidle.patch
 0013-haptic.patch
+0014-camera-mt6893-support.patch
+0015-camera-mt6893-isp.patch
+0016-camera-imx766.patch
+0017-camera-ak7377.patch
+0018-camera-imx615.patch
+0019-camera-nord2t-dt.patch

@@ -1,0 +1,213 @@
+Subject: libcamera: add IMX355, IMX766 and IMX615 sensor support and Nord 2T properties
+
+Add CameraSensorHelper and static property support for the three Nord 2T
+sensors.
+
+IMX355 uses the mainline linear 1024/(1024-code) gain mapping (Fedora 45's
+libcamera 0.7.2 has no imx355 entry so AE otherwise never raises gain) and
+Nord 2T mounting defaults (rear camera, rotation 90 deg for the phone lying
+on its left side; the mainline imx355 driver has no V4L2 camera
+orientation/rotation controls). The simple pipeline reports
+Orientation::Rotate90 via PipeWire's video-transform
+metadata/GStreamer image-orientation tag for clients to rotate 90 deg
+clockwise from the raw 180-deg upside-down view.
+
+IMX766 uses the linear 16384/(16384-code) gain matching the sensor
+register 0x0204, 64 black level as seen in captured 10-bit dark frames,
+and the same Nord 2T rear-camera location/rotation defaults as IMX355
+(the mainline imx766 driver exposes no orientation control).
+
+IMX615 uses the vendor gain units 64..4096 mapped linearly as gain / 64,
+64 black level, 0.8 um pixel properties, front-camera location and the
+corrected 90 degree mounting rotation for cam1 (vendor 270 rendered upside
+down).
+
+---
+ src/ipa/libipa/camera_sensor_helper.cpp           | 45 ++++++++++++++++++++
+ src/libcamera/sensor/camera_sensor_legacy.cpp     | 50 +++++++++++++++++++++++
+ src/libcamera/sensor/camera_sensor_properties.cpp | 48 ++++++++++++++++++++++
+ 3 files changed, 143 insertions(+)
+
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 9457d62..bdff219 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -617,6 +617,51 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("imx335", CameraSensorHelperImx335)
+ 
++class CameraSensorHelperImx355 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperImx355()
++	{
++		/* From datasheet: 64 at 10bits. */
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("imx355", CameraSensorHelperImx355)
++
++class CameraSensorHelperImx766 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperImx766()
++	{
++		/* 10-bit black pedestal 64 (matches captured dark frames). */
++		blackLevel_ = 4096;
++		/*
++		 * Mainline imx766 analog gain register 0x0204:
++		 * gain = 16384 / (16384 - code), 1x..64x.
++		 */
++		gain_ = AnalogueGainLinear{ 0, 16384, -1, 16384 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("imx766", CameraSensorHelperImx766)
++
++class CameraSensorHelperImx615 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperImx615()
++	{
++		/* 10-bit black pedestal 64 (vendor IMX615 dark level). */
++		blackLevel_ = 4096;
++		/*
++		 * The driver accepts vendor gain units 64..4096 (64 = 1x)
++		 * and maps them to register 0x0204 as 4096 - (1024*64)/gain.
++		 * So V4L2 gain code 64 is 1x and gain = code / 64.
++		 */
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 64 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("imx615", CameraSensorHelperImx615)
++
+ class CameraSensorHelperImx415 : public CameraSensorHelper
+ {
+ public:
+diff --git a/src/libcamera/sensor/camera_sensor_legacy.cpp b/src/libcamera/sensor/camera_sensor_legacy.cpp
+index 6a68382..3db4096 100644
+--- a/src/libcamera/sensor/camera_sensor_legacy.cpp
++++ b/src/libcamera/sensor/camera_sensor_legacy.cpp
+@@ -591,6 +591,24 @@ int CameraSensorLegacy::initProperties()
+ 			break;
+ 		}
+ 		properties_.set(properties::Location, propertyValue);
++	} else if (model_ == "imx355") {
++		/* The mainline imx355 driver does not expose V4L2 camera controls. */
++		LOG(CameraSensor, Info)
++			<< "Using default camera location Back for imx355";
++		properties_.set(properties::Location,
++				properties::CameraLocationBack);
++	} else if (model_ == "imx766") {
++		/* The mainline imx766 driver does not expose V4L2 camera controls. */
++		LOG(CameraSensor, Info)
++			<< "Using default camera location Back for imx766";
++		properties_.set(properties::Location,
++				properties::CameraLocationBack);
++	} else if (model_ == "imx615") {
++		/* The local imx615 driver does not expose V4L2 camera controls. */
++		LOG(CameraSensor, Info)
++			<< "Using default camera location Front for imx615";
++		properties_.set(properties::Location,
++				properties::CameraLocationFront);
+ 	} else {
+ 		LOG(CameraSensor, Warning) << "Failed to retrieve the camera location";
+ 	}
+@@ -613,6 +631,38 @@ int CameraSensorLegacy::initProperties()
+ 		}
+ 
+ 		properties_.set(properties::Rotation, propertyValue);
++	} else if (model_ == "imx355") {
++		/*
++		 * The IMX355 on the Nord 2T needs a 90 degree rotation relative to
++		 * the phone's sideways (left-side) use; the mainline driver does not
++		 * expose V4L2_CID_CAMERA_SENSOR_ROTATION. Report the mounting
++		 * orientation so clients (PipeWire/GStreamer video transform tag)
++		 * rotate the raw sensor stream 90 degrees clockwise from the old
++		 * upside-down 180 degree view.
++		 */
++		LOG(CameraSensor, Info)
++			<< "Using default rotation 90 degrees for imx355";
++		properties_.set(properties::Rotation, 90);
++		mountingOrientation_ = Orientation::Rotate90;
++	} else if (model_ == "imx766") {
++		/*
++		 * The main rear IMX766 uses the same Nord 2T mounting orientation
++		 * convention as the rear IMX355 (90 degrees for left-side use).
++		 */
++		LOG(CameraSensor, Info)
++			<< "Using default rotation 90 degrees for imx766";
++		properties_.set(properties::Rotation, 90);
++		mountingOrientation_ = Orientation::Rotate90;
++	} else if (model_ == "imx615") {
++		/*
++		 * Front IMX615 (cam1) uses CMMCLK0/CSI port 0. Vendor
++		 * CustomCfgSetting says 270 degrees, but that renders upside
++		 * down on this handset; corrected rotation is 90 deg.
++		 */
++		LOG(CameraSensor, Info)
++			<< "Using default rotation 90 degrees for imx615";
++		properties_.set(properties::Rotation, 90);
++		mountingOrientation_ = Orientation::Rotate90;
+ 	} else {
+ 		LOG(CameraSensor, Warning)
+ 			<< "Rotation control not available, default to 0 degrees";
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+index 2804315..6d125b1 100644
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -261,6 +261,54 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 			.testPatternModes = {},
+ 			.sensorDelays = { },
+ 		} },
++		{ "imx355", {
++			.unitCellSize = { 1120, 1120 },
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++				{ controls::draft::TestPatternModeSolidColor, 1 },
++				{ controls::draft::TestPatternModeColorBars, 2 },
++				{ controls::draft::TestPatternModeColorBarsFadeToGray, 3 },
++				{ controls::draft::TestPatternModePn9, 4 },
++			},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
++		{ "imx766", {
++			.unitCellSize = { 1000, 1000 },
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++				{ controls::draft::TestPatternModeSolidColor, 1 },
++				{ controls::draft::TestPatternModeColorBars, 2 },
++				{ controls::draft::TestPatternModeColorBarsFadeToGray, 3 },
++				{ controls::draft::TestPatternModePn9, 4 },
++			},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
++		{ "imx615", {
++			.unitCellSize = { 800, 800 },
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++				{ controls::draft::TestPatternModeSolidColor, 1 },
++				{ controls::draft::TestPatternModeColorBars, 2 },
++				{ controls::draft::TestPatternModeColorBarsFadeToGray, 3 },
++				{ controls::draft::TestPatternModePn9, 4 },
++			},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
+ 		{ "imx415", {
+ 			.unitCellSize = { 1450, 1450 },
+ 			.testPatternModes = {},

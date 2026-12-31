@@ -1,0 +1,12 @@
+%YAML 1.1
+---
+version: 1
+configuration:
+  software_isp:
+    mode: gpu
+    threads: 4
+  pipelines:
+    simple:
+      supported_devices:
+        - driver: mtk-seninf
+          software_isp: true

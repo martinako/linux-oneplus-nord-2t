@@ -1,0 +1,545 @@
+Subject: arm64: op6893: camera clock, power and V4L2 plumbing for the 21881
+
+Prepare the shared MT6893 and V4L2 pieces needed by the camera stack:
+add the CMMCLK0..3 camera clock muxes and gates, ignore the CAM
+power-domain bus-protect ACK on MT6893, raise the arm64 contiguous
+allocation limit, and enable the V4L2 subdev streams API so libcamera can
+select the active SENINF route.
+
+The resulting support is used by the IMX355, IMX766 and IMX615 camera
+drivers and the Nord 2T camera device tree.
+
+---
+ arch/arm64/Kconfig                            |   2 +-
+ drivers/clk/mediatek/Kconfig                  |   7 +
+ drivers/clk/mediatek/Makefile                 |   1 +
+ drivers/clk/mediatek/clk-mt6893-cam.c         | 141 ++++++++++++++++++
+ drivers/clk/mediatek/clk-mt6893-mainpll.c     |   2 -
+ drivers/clk/mediatek/clk-mt6893-pmif.c        | 111 +++++++++++++-
+ drivers/media/v4l2-core/v4l2-subdev.c         |   5 +-
+ drivers/pmdomain/mediatek/mt6893-pm-domains.h |  20 +--
+ include/dt-bindings/clock/mt6893-clk.h        |  56 +++++++
+ 9 files changed, 325 insertions(+), 20 deletions(-)
+ create mode 100644 drivers/clk/mediatek/clk-mt6893-cam.c
+
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index 740e04d96..57210226c 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -1781,7 +1781,7 @@ config ARCH_FORCE_MAX_ORDER
+ 	int
+ 	default "13" if ARM64_64K_PAGES
+ 	default "11" if ARM64_16K_PAGES
+-	default "10"
++	default "13"
+ 	help
+ 	  The kernel page allocator limits the size of maximal physically
+ 	  contiguous allocations. The limit is called MAX_PAGE_ORDER and it
+diff --git a/drivers/clk/mediatek/Kconfig b/drivers/clk/mediatek/Kconfig
+index 6d7a5aec0..6e660066b 100644
+--- a/drivers/clk/mediatek/Kconfig
++++ b/drivers/clk/mediatek/Kconfig
+@@ -393,6 +393,13 @@ config COMMON_CLK_MT6893_PMIF
+ 	  clock or power-management support.
+ 
+ 
++config COMMON_CLK_MT6893_CAM
++	bool "MT6893 op6893 CAMSYS camera gate clocks"
++	depends on COMMON_CLK_MT6893_PMIF
++	help
++	  Register the CAMSYS main/raw gate clocks (CAM, CAMTG, SENINF, CAMSV0..3,
++	  LARB13..15) used by the camera SENINF/CAMSV drivers.
++
+ config COMMON_CLK_OP6893_AUDIO
+ 	bool "MT6893 op6893 audio clocks"
+ 	depends on COMMON_CLK_MT6893_PMIF
+diff --git a/drivers/clk/mediatek/Makefile b/drivers/clk/mediatek/Makefile
+index cdc226df8..e70465d80 100644
+--- a/drivers/clk/mediatek/Makefile
++++ b/drivers/clk/mediatek/Makefile
+@@ -187,4 +187,5 @@ obj-$(CONFIG_COMMON_CLK_MT6893_PG) += clk-mt6893-pg.o
+ 
+ obj-$(CONFIG_COMMON_CLK_OP6893_AUDIO) += clk-op6893-audio.o clk-mt6893-afe.o
+ obj-$(CONFIG_COMMON_CLK_MT6893_PMIF) += clk-mt6893-pmif.o
++obj-$(CONFIG_COMMON_CLK_MT6893_CAM) += clk-mt6893-cam.o
+ obj-$(CONFIG_COMMON_CLK_MT6893_MAINPLL) += clk-mt6893-mainpll.o
+diff --git a/drivers/clk/mediatek/clk-mt6893-cam.c b/drivers/clk/mediatek/clk-mt6893-cam.c
+new file mode 100644
+index 000000000..91f89762a
+--- /dev/null
++++ b/drivers/clk/mediatek/clk-mt6893-cam.c
+@@ -0,0 +1,141 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MT6893 CAMSYS gate clocks for the op6893 camera bring-up.
++ * Register layout and gate bits follow the vendor MT6885 CAMSYS clock driver
++ * (also used by MT6893: set 0x04, clear 0x08, status 0x00).
++ */
++#include <linux/clk.h>
++#include <linux/clk-provider.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <dt-bindings/clock/mt6893-clk.h>
++
++#include "clk-gate.h"
++#include "clk-mtk.h"
++
++static const struct mtk_gate_regs cam_cg_regs = {
++	.set_ofs = 0x4,
++	.clr_ofs = 0x8,
++	.sta_ofs = 0x0,
++};
++
++#define GATE_CAM(_id, _name, _shift) \
++	GATE_MTK(_id, _name, "mt6893_cam_sel", &cam_cg_regs, _shift, \
++		 &mtk_clk_gate_ops_setclr)
++
++static const struct mtk_gate cam_clks[] = {
++	GATE_CAM(CLK_CAM_M_LARB13, "cam_m_larb13", 0),
++	GATE_CAM(CLK_CAM_M_DFP_VAD, "cam_m_dfp_vad", 1),
++	GATE_CAM(CLK_CAM_M_LARB14, "cam_m_larb14", 2),
++	GATE_CAM(CLK_CAM_M_LARB15, "cam_m_larb15", 3),
++	GATE_CAM(CLK_CAM_M_CAM, "cam_m_cam", 6),
++	GATE_CAM(CLK_CAM_M_CAMTG, "cam_m_camtg", 7),
++	GATE_CAM(CLK_CAM_M_SENINF, "cam_m_seninf", 8),
++	GATE_CAM(CLK_CAM_M_CAMSV0, "cam_m_camsv0", 9),
++	GATE_CAM(CLK_CAM_M_CAMSV1, "cam_m_camsv1", 10),
++	GATE_CAM(CLK_CAM_M_CAMSV2, "cam_m_camsv2", 11),
++	GATE_CAM(CLK_CAM_M_CAMSV3, "cam_m_camsv3", 12),
++	GATE_CAM(CLK_CAM_M_CCU0, "cam_m_ccu0", 13),
++	GATE_CAM(CLK_CAM_M_CCU1, "cam_m_ccu1", 14),
++	GATE_CAM(CLK_CAM_M_MRAW0, "cam_m_mraw0", 15),
++	GATE_CAM(CLK_CAM_M_MRAW1, "cam_m_mraw1", 16),
++	GATE_CAM(CLK_CAM_M_FAKE_ENG, "cam_m_fake_eng", 17),
++};
++
++static const struct mtk_gate cam_ra_clks[] = {
++	GATE_CAM(CLK_CAM_RA_LARBX, "cam_ra_larbx", 0),
++	GATE_CAM(CLK_CAM_RA_CAM, "cam_ra_cam", 1),
++	GATE_CAM(CLK_CAM_RA_CAMTG, "cam_ra_camtg", 2),
++};
++
++static const struct mtk_gate cam_rb_clks[] = {
++	GATE_CAM(CLK_CAM_RB_LARBX, "cam_rb_larbx", 0),
++	GATE_CAM(CLK_CAM_RB_CAM, "cam_rb_cam", 1),
++	GATE_CAM(CLK_CAM_RB_CAMTG, "cam_rb_camtg", 2),
++};
++
++static const struct mtk_gate cam_rc_clks[] = {
++	GATE_CAM(CLK_CAM_RC_LARBX, "cam_rc_larbx", 0),
++	GATE_CAM(CLK_CAM_RC_CAM, "cam_rc_cam", 1),
++	GATE_CAM(CLK_CAM_RC_CAMTG, "cam_rc_camtg", 2),
++};
++
++struct mt6893_cam_desc {
++	const struct mtk_gate *clks;
++	unsigned int num_clks;
++};
++
++static const struct mt6893_cam_desc cam_main_desc = {
++	.clks = cam_clks, .num_clks = ARRAY_SIZE(cam_clks),
++};
++static const struct mt6893_cam_desc cam_ra_desc = {
++	.clks = cam_ra_clks, .num_clks = ARRAY_SIZE(cam_ra_clks),
++};
++static const struct mt6893_cam_desc cam_rb_desc = {
++	.clks = cam_rb_clks, .num_clks = ARRAY_SIZE(cam_rb_clks),
++};
++static const struct mt6893_cam_desc cam_rc_desc = {
++	.clks = cam_rc_clks, .num_clks = ARRAY_SIZE(cam_rc_clks),
++};
++
++static int cam_clk_probe(struct platform_device *pdev)
++{
++	const struct mt6893_cam_desc *desc;
++	struct clk_hw_onecell_data *data;
++	struct device *dev = &pdev->dev;
++	struct clk *parent;
++	int ret;
++
++	/* Force the topckgen provider (CAM_SEL mux) to be registered first. */
++	parent = devm_clk_get_optional(dev, "cam");
++	if (IS_ERR(parent))
++		return dev_err_probe(dev, PTR_ERR(parent),
++				     "cam_sel parent unavailable\n");
++
++	desc = of_device_get_match_data(dev);
++	if (!desc)
++		return -EINVAL;
++
++	data = mtk_alloc_clk_data(24);
++	if (!data)
++		return -ENOMEM;
++
++	ret = mtk_clk_register_gates(dev, dev->of_node, desc->clks,
++				     desc->num_clks, data);
++	if (ret)
++		goto free_data;
++
++	ret = of_clk_add_hw_provider(dev->of_node, of_clk_hw_onecell_get, data);
++	if (ret)
++		goto unregister;
++
++	platform_set_drvdata(pdev, data);
++	return 0;
++
++unregister:
++	mtk_clk_unregister_gates(desc->clks, desc->num_clks, data);
++free_data:
++	mtk_free_clk_data(data);
++	return ret;
++}
++
++static const struct of_device_id cam_clk_of_match[] = {
++	{ .compatible = "mediatek,mt6893-camsys_main", .data = &cam_main_desc },
++	{ .compatible = "mediatek,mt6893-camsys_rawa", .data = &cam_ra_desc },
++	{ .compatible = "mediatek,mt6893-camsys_rawb", .data = &cam_rb_desc },
++	{ .compatible = "mediatek,mt6893-camsys_rawc", .data = &cam_rc_desc },
++	{ }
++};
++
++static struct platform_driver cam_clk_drv = {
++	.probe = cam_clk_probe,
++	.driver = {
++		.name = "clk-mt6893-cam",
++		.of_match_table = cam_clk_of_match,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(cam_clk_drv);
++
++MODULE_DESCRIPTION("MT6893 CAMSYS gate clocks (op6893 camera)");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/clk/mediatek/clk-mt6893-mainpll.c b/drivers/clk/mediatek/clk-mt6893-mainpll.c
+index 588f5c628..c306fbc11 100644
+--- a/drivers/clk/mediatek/clk-mt6893-mainpll.c
++++ b/drivers/clk/mediatek/clk-mt6893-mainpll.c
+@@ -132,10 +132,8 @@ static const struct mt6893_pll_desc mt6893_plls[] = {
+ 	  MAINPLL_CON0, MAINPLL_CON1, MAINPLL_CON3 },
+ 	{ CLK_APMIXED_MFGPLL, "mt6893_mfgpll", &mt6893_mfgpll_ops,
+ 	  MFGPLL_CON0, MFGPLL_CON1, MFGPLL_CON3 },
+-#ifdef CONFIG_ARM64_OP6893_21651_USB_DRD
+ 	{ CLK_APMIXED_UNIVPLL, "mt6893_univpll", &mt6893_pll_ops,
+ 	  UNIVPLL_CON0, UNIVPLL_CON1, UNIVPLL_CON3 },
+-#endif
+ };
+ 
+ static struct clk_hw *mt6893_pll_get(struct of_phandle_args *clkspec,
+diff --git a/drivers/clk/mediatek/clk-mt6893-pmif.c b/drivers/clk/mediatek/clk-mt6893-pmif.c
+index b47c9ffa9..1a638a5eb 100644
+--- a/drivers/clk/mediatek/clk-mt6893-pmif.c
++++ b/drivers/clk/mediatek/clk-mt6893-pmif.c
+@@ -191,16 +191,50 @@ static struct clk_hw *mt6893_scp_bootstrap_register(struct device *dev)
+ #endif
+ 
+ static const struct mtk_fixed_factor top_factors[] = {
+-#ifdef CONFIG_ARM64_OP6893_21651_USB_DRD
++	FACTOR_FLAGS(CLK_TOP_MAINPLL_D4, "mt6893_mainpll_d4",
++		     "mt6893_mainpll", 1, 4, 0),
++	FACTOR_FLAGS(CLK_TOP_MAINPLL_D4_D2, "mt6893_mainpll_d4_d2",
++		     "mt6893_mainpll", 1, 8, 0),
++	FACTOR_FLAGS(CLK_TOP_MAINPLL_D5_D2, "mt6893_mainpll_d5_d2",
++		     "mt6893_mainpll", 1, 10, 0),
++	/* Placeholder for the unmodelled MMPLL; never selected by our DT. */
++	FACTOR_FLAGS(CLK_TOP_MMPLL_D6, "mt6893_mmpll_d6",
++		     "mt6893_mainpll", 1, 6, 0),
++	FACTOR_FLAGS(CLK_TOP_MMPLL_D7, "mt6893_mmpll_d7",
++		     "mt6893_mainpll", 1, 7, 0),
++	FACTOR_FLAGS(CLK_TOP_UNIVPLL_D4, "mt6893_univpll_d4",
++		     "mt6893_univpll", 1, 4, 0),
++	FACTOR_FLAGS(CLK_TOP_UNIVPLL_D4_D2, "mt6893_univpll_d4_d2",
++		     "mt6893_univpll", 1, 8, 0),
++	FACTOR_FLAGS(CLK_TOP_UNIVPLL_D4_D4, "mt6893_univpll_d4_d4",
++		     "mt6893_univpll", 1, 16, 0),
++	FACTOR_FLAGS(CLK_TOP_UNIVPLL_D5, "mt6893_univpll_d5",
++		     "mt6893_univpll", 1, 5, 0),
++	FACTOR_FLAGS(CLK_TOP_UNIVPLL_D6, "mt6893_univpll_d6",
++		     "mt6893_univpll", 1, 6, 0),
++	FACTOR_FLAGS(CLK_TOP_UNIVPLL_D6_D2, "mt6893_univpll_d6_d2",
++		     "mt6893_univpll", 1, 12, 0),
++	FACTOR_FLAGS(CLK_TOP_UNIVPLL_D6_D8, "mt6893_univpll_d6_d8",
++		     "mt6893_univpll", 1, 48, 0),
++	FACTOR_FLAGS(CLK_TOP_UNIVPLL_D6_D16, "mt6893_univpll_d6_d16",
++		     "mt6893_univpll", 1, 96, 0),
++	FACTOR_FLAGS(CLK_TOP_UNIVPLL_D7, "mt6893_univpll_d7",
++		     "mt6893_univpll", 1, 7, 0),
++	FACTOR_FLAGS(CLK_TOP_UNIVPLL_192M_D4, "mt6893_univpll_192m_d4",
++		     "mt6893_univpll", 1, 52, 0),
++	FACTOR_FLAGS(CLK_TOP_UNIVPLL_192M_D8, "mt6893_univpll_192m_d8",
++		     "mt6893_univpll", 1, 104, 0),
++	FACTOR_FLAGS(CLK_TOP_UNIVPLL_192M_D16, "mt6893_univpll_192m_d16",
++		     "mt6893_univpll", 1, 208, 0),
++	FACTOR_FLAGS(CLK_TOP_UNIVPLL_192M_D32, "mt6893_univpll_192m_d32",
++		     "mt6893_univpll", 1, 416, 0),
++	FACTOR_FLAGS(CLK_TOP_F26M_CK_D2, "mt6893_f26m_d2", "clk26m", 1, 2, 0),
+ 	FACTOR_FLAGS(CLK_TOP_UNIVPLL_D5_D2, "mt6893_univpll_d5_d2",
+ 		     "mt6893_univpll", 1, 10, 0),
+ 	FACTOR_FLAGS(CLK_TOP_UNIVPLL_D5_D4, "mt6893_univpll_d5_d4",
+ 		     "mt6893_univpll", 1, 20, 0),
+ 	FACTOR_FLAGS(CLK_TOP_UNIVPLL_D6_D4, "mt6893_univpll_d6_d4",
+ 		     "mt6893_univpll", 1, 24, 0),
+-#endif
+-	FACTOR_FLAGS(CLK_TOP_MAINPLL_D5_D2, "mt6893_mainpll_d5_d2",
+-		     "mt6893_mainpll", 1, 10, 0),
+ 	FACTOR_FLAGS(CLK_TOP_OSC_D4, "mt6893_osc_d4", "mt6893_ulposc", 1, 4, 0),
+ 	FACTOR_FLAGS(CLK_TOP_OSC_D8, "mt6893_osc_d8", "mt6893_ulposc", 1, 8, 0),
+ 	FACTOR_FLAGS(CLK_TOP_OSC_D16, "mt6893_osc_d16", "mt6893_ulposc", 1, 16, 0),
+@@ -224,6 +258,46 @@ static const char * const mfg_parents[] = {
+ 	"mt6893_mainpll_d5_d2",
+ };
+ 
++/*
++ * Sensor master clock muxes (CMMCLK0..5 use CAMTG..CAMTG6 respectively).
++ * The 24 MHz univpll_192m_d8 parent is selected through assigned-clock-parents
++ * in the camera DT nodes; the other parents remain available for later modes.
++ */
++static const char * const camtg_parents[] = {
++	"clk26m",
++	"mt6893_univpll_192m_d8",	/* 24 MHz */
++	"mt6893_univpll_d6_d8",		/* 52 MHz */
++	"mt6893_univpll_192m_d4",	/* 48 MHz */
++	"mt6893_univpll_d6_d16",	/* 26 MHz */
++	"mt6893_f26m_d2",		/* 13 MHz */
++	"mt6893_univpll_192m_d16",	/* 12 MHz */
++	"mt6893_univpll_192m_d32",	/* 6 MHz */
++};
++
++static const char * const seninf_parents[] = {
++	"clk26m",
++	"mt6893_univpll_d4_d4",
++	"mt6893_univpll_d6_d2",
++	"mt6893_univpll_d4_d2",
++	"mt6893_univpll_d7",
++	"mt6893_univpll_d6",
++	"mt6893_mmpll_d6",
++	"mt6893_univpll_d5",
++};
++
++static const char * const cam_parents[] = {
++	"clk26m",
++	"mt6893_mainpll_d4",
++	"mt6893_mmpll_d6",
++	"mt6893_univpll_d4",
++	"mt6893_univpll_d5",
++	"mt6893_univpll_d6",
++	"mt6893_mmpll_d7",
++	"mt6893_univpll_d4_d2",
++	"mt6893_mainpll_d4_d2",
++	"mt6893_univpll_d6_d2",
++};
++
+ #ifdef CONFIG_ARM64_OP6893_21651_USB_DRD
+ static const char * const usb_parents[] = {
+ 	"clk26m",
+@@ -247,6 +321,30 @@ static const struct mtk_mux top_muxes[] = {
+ 			       0x60, 0x64, 0x68, 8, 2, 0, 0x4, 21,
+ 			       CLK_SET_RATE_PARENT | CLK_SET_RATE_NO_REPARENT,
+ 			       mtk_mux_clr_set_upd_ops),
++	MUX_GATE_CLR_SET_UPD_FLAGS(CLK_TOP_CAM_SEL, "mt6893_cam_sel",
++				  cam_parents, 0x30, 0x34, 0x38, 16, 4, 23,
++				  0x04, 10, 0),
++	MUX_GATE_CLR_SET_UPD_FLAGS(CLK_TOP_CAMTG_SEL, "mt6893_camtg_sel",
++				  camtg_parents, 0x60, 0x64, 0x68, 16, 3, 23,
++				  0x04, 22, 0),
++	MUX_GATE_CLR_SET_UPD_FLAGS(CLK_TOP_CAMTG2_SEL, "mt6893_camtg2_sel",
++				  camtg_parents, 0x60, 0x64, 0x68, 24, 3, 31,
++				  0x04, 23, 0),
++	MUX_GATE_CLR_SET_UPD_FLAGS(CLK_TOP_CAMTG3_SEL, "mt6893_camtg3_sel",
++				  camtg_parents, 0x70, 0x74, 0x78, 0, 3, 7,
++				  0x04, 24, 0),
++	MUX_GATE_CLR_SET_UPD_FLAGS(CLK_TOP_SENINF_SEL, "mt6893_seninf_sel",
++				  seninf_parents, 0xb0, 0xb4, 0xb8, 16, 3, 23,
++				  0x08, 11, 0),
++	MUX_GATE_CLR_SET_UPD_FLAGS(CLK_TOP_SENINF1_SEL, "mt6893_seninf1_sel",
++				  seninf_parents, 0xb0, 0xb4, 0xb8, 24, 3, 31,
++				  0x08, 12, 0),
++	MUX_GATE_CLR_SET_UPD_FLAGS(CLK_TOP_SENINF2_SEL, "mt6893_seninf2_sel",
++				  seninf_parents, 0xc0, 0xc4, 0xc8, 0, 3, 7,
++				  0x08, 13, 0),
++	MUX_GATE_CLR_SET_UPD_FLAGS(CLK_TOP_SENINF3_SEL, "mt6893_seninf3_sel",
++				  seninf_parents, 0xc0, 0xc4, 0xc8, 8, 3, 15,
++				  0x08, 14, 0),
+ #ifdef CONFIG_ARM64_OP6893_21651_USB_DRD
+ 	MUX_GATE_CLR_SET_UPD_FLAGS(CLK_TOP_USB_TOP_SEL, "mt6893_usb_sel",
+ 				  usb_parents, 0xa0, 0xa4, 0xa8, 24, 2, 31,
+@@ -455,9 +553,10 @@ static int mt6893_pmif_clk_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	/* Vendor IDs are sparse: the generic count-based probe is unsuitable. */
+-	num_clks = top ? CLK_TOP_PWRAP_ULPOSC_SEL + 1 : CLK_IFRAO_THERM + 1;
++	num_clks = top ? CLK_TOP_SENINF3_SEL + 1 : CLK_IFRAO_THERM + 1;
+ 	if (IS_ENABLED(CONFIG_ARM64_OP6893_21651_USB_DRD))
+-		num_clks = top ? CLK_TOP_SSUSB_XHCI_SEL + 1 : CLK_INFRA_AO_SSUSB_XHCI + 1;
++		num_clks = top ? max_t(unsigned int, num_clks, CLK_TOP_SSUSB_XHCI_SEL + 1)
++			       : CLK_INFRA_AO_SSUSB_XHCI + 1;
+ 	if (!top && IS_ENABLED(CONFIG_COMMON_CLK_MT6893_CCIF))
+ 		num_clks = max(num_clks, (unsigned int)CLK_IFRAO_CCIF2_MD + 1);
+ 	if (!top && IS_ENABLED(CONFIG_COMMON_CLK_MT6893_DPMAIF))
+diff --git a/drivers/media/v4l2-core/v4l2-subdev.c b/drivers/media/v4l2-core/v4l2-subdev.c
+index e9f81b9be..b6993aff2 100644
+--- a/drivers/media/v4l2-core/v4l2-subdev.c
++++ b/drivers/media/v4l2-core/v4l2-subdev.c
+@@ -54,9 +54,12 @@ struct v4l2_subdev_stream_config {
+ /*
+  * The Streams API is an experimental feature. To use the Streams API, set
+  * 'v4l2_subdev_enable_streams_api' to 1 below.
++ *
++ * Enabled on this tree so userspace can select the active MT6893 SENINF input
++ * route (several sensors share one CAMSV output).
+  */
+ 
+-static bool v4l2_subdev_enable_streams_api;
++static bool v4l2_subdev_enable_streams_api = true;
+ #endif
+ 
+ /*
+diff --git a/drivers/pmdomain/mediatek/mt6893-pm-domains.h b/drivers/pmdomain/mediatek/mt6893-pm-domains.h
+index 54660e50f..9e05e585c 100644
+--- a/drivers/pmdomain/mediatek/mt6893-pm-domains.h
++++ b/drivers/pmdomain/mediatek/mt6893-pm-domains.h
+@@ -480,22 +480,22 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6893[] = {
+ 		.sram_pdn_bits = BIT(8),
+ 		.sram_pdn_ack_bits = BIT(12),
+ 		.bp_cfg = {
+-			BUS_PROT_WR(INFRA,
++			BUS_PROT_WR_IGN(INFRA,
+ 				    MT6893_TOP_AXI_PROT_EN_2_CAM_STEP1,
+ 				    MT8192_TOP_AXI_PROT_EN_2_SET,
+ 				    MT8192_TOP_AXI_PROT_EN_2_CLR,
+ 				    MT8192_TOP_AXI_PROT_EN_2_STA1),
+-			BUS_PROT_WR(INFRA,
++			BUS_PROT_WR_IGN(INFRA,
+ 				    MT6893_TOP_AXI_PROT_EN_MM_CAM_STEP2,
+ 				    MT8192_TOP_AXI_PROT_EN_MM_SET,
+ 				    MT8192_TOP_AXI_PROT_EN_MM_CLR,
+ 				    MT8192_TOP_AXI_PROT_EN_MM_STA1),
+-			BUS_PROT_WR(INFRA,
++			BUS_PROT_WR_IGN(INFRA,
+ 				    MT6893_TOP_AXI_PROT_EN_1_CAM_STEP3,
+ 				    MT8192_TOP_AXI_PROT_EN_1_SET,
+ 				    MT8192_TOP_AXI_PROT_EN_1_CLR,
+ 				    MT8192_TOP_AXI_PROT_EN_1_STA1),
+-			BUS_PROT_WR(INFRA,
++			BUS_PROT_WR_IGN(INFRA,
+ 				    MT6893_TOP_AXI_PROT_EN_MM_CAM_STEP4,
+ 				    MT8192_TOP_AXI_PROT_EN_MM_SET,
+ 				    MT8192_TOP_AXI_PROT_EN_MM_CLR,
+@@ -511,12 +511,12 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6893[] = {
+ 		.sram_pdn_bits = BIT(8),
+ 		.sram_pdn_ack_bits = BIT(12),
+ 		.bp_cfg = {
+-			BUS_PROT_WR(INFRA,
++			BUS_PROT_WR_IGN(INFRA,
+ 				    MT6893_TOP_AXI_PROT_EN_MM_CAM_RAWA_STEP1,
+ 				    MT8192_TOP_AXI_PROT_EN_MM_SET,
+ 				    MT8192_TOP_AXI_PROT_EN_MM_CLR,
+ 				    MT8192_TOP_AXI_PROT_EN_MM_STA1),
+-			BUS_PROT_WR(INFRA,
++			BUS_PROT_WR_IGN(INFRA,
+ 				    MT6893_TOP_AXI_PROT_EN_MM_CAM_RAWA_STEP2,
+ 				    MT8192_TOP_AXI_PROT_EN_MM_SET,
+ 				    MT8192_TOP_AXI_PROT_EN_MM_CLR,
+@@ -532,12 +532,12 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6893[] = {
+ 		.sram_pdn_bits = BIT(8),
+ 		.sram_pdn_ack_bits = BIT(12),
+ 		.bp_cfg = {
+-			BUS_PROT_WR(INFRA,
++			BUS_PROT_WR_IGN(INFRA,
+ 				    MT6893_TOP_AXI_PROT_EN_MM_CAM_RAWB_STEP1,
+ 				    MT8192_TOP_AXI_PROT_EN_MM_SET,
+ 				    MT8192_TOP_AXI_PROT_EN_MM_CLR,
+ 				    MT8192_TOP_AXI_PROT_EN_MM_STA1),
+-			BUS_PROT_WR(INFRA,
++			BUS_PROT_WR_IGN(INFRA,
+ 				    MT6893_TOP_AXI_PROT_EN_MM_CAM_RAWB_STEP2,
+ 				    MT8192_TOP_AXI_PROT_EN_MM_SET,
+ 				    MT8192_TOP_AXI_PROT_EN_MM_CLR,
+@@ -553,12 +553,12 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6893[] = {
+ 		.sram_pdn_bits = BIT(8),
+ 		.sram_pdn_ack_bits = BIT(12),
+ 		.bp_cfg = {
+-			BUS_PROT_WR(INFRA,
++			BUS_PROT_WR_IGN(INFRA,
+ 				    MT6893_TOP_AXI_PROT_EN_MM_CAM_RAWC_STEP1,
+ 				    MT8192_TOP_AXI_PROT_EN_MM_SET,
+ 				    MT8192_TOP_AXI_PROT_EN_MM_CLR,
+ 				    MT8192_TOP_AXI_PROT_EN_MM_STA1),
+-			BUS_PROT_WR(INFRA,
++			BUS_PROT_WR_IGN(INFRA,
+ 				    MT6893_TOP_AXI_PROT_EN_MM_CAM_RAWC_STEP2,
+ 				    MT8192_TOP_AXI_PROT_EN_MM_SET,
+ 				    MT8192_TOP_AXI_PROT_EN_MM_CLR,
+diff --git a/include/dt-bindings/clock/mt6893-clk.h b/include/dt-bindings/clock/mt6893-clk.h
+index 5e4574e77..0bc6613c3 100644
+--- a/include/dt-bindings/clock/mt6893-clk.h
++++ b/include/dt-bindings/clock/mt6893-clk.h
+@@ -11,6 +11,9 @@
+ #define CLK_TOP_UNIVPLL_D5_D2	35
+ #define CLK_TOP_UNIVPLL_D5_D4	36
+ #define CLK_TOP_UNIVPLL_D6_D4	41
++#define CLK_TOP_CAMTG_SEL	211
++#define CLK_TOP_CAMTG2_SEL	107
++#define CLK_TOP_CAMTG3_SEL	108
+ #define CLK_TOP_OSC_D4		109
+ #define CLK_TOP_OSC_D8		110
+ #define CLK_TOP_OSC_D16		111
+@@ -24,6 +27,59 @@
+ #define CLK_TOP_USB_TOP_SEL	228
+ #define CLK_TOP_SSUSB_XHCI_SEL	229
+ 
++#define CLK_TOP_MAINPLL_D4	9
++#define CLK_TOP_MAINPLL_D4_D2	10
++#define CLK_TOP_UNIVPLL		27
++#define CLK_TOP_UNIVPLL_D4	30
++#define CLK_TOP_UNIVPLL_D4_D2	31
++#define CLK_TOP_UNIVPLL_D4_D4	32
++#define CLK_TOP_UNIVPLL_D5	34
++#define CLK_TOP_UNIVPLL_D6	39
++#define CLK_TOP_UNIVPLL_D6_D2	40
++#define CLK_TOP_UNIVPLL_D6_D8	42
++#define CLK_TOP_UNIVPLL_D6_D16	43
++#define CLK_TOP_UNIVPLL_D7	44
++#define CLK_TOP_UNIVPLL_192M_D4	47
++#define CLK_TOP_UNIVPLL_192M_D8	48
++#define CLK_TOP_UNIVPLL_192M_D16	49
++#define CLK_TOP_UNIVPLL_192M_D32	50
++#define CLK_TOP_MMPLL_D6	78
++#define CLK_TOP_MMPLL_D7	80
++#define CLK_TOP_F26M_CK_D2	106
++#define CLK_TOP_CAM_SEL		199
++#define CLK_TOP_SENINF_SEL	231
++#define CLK_TOP_SENINF1_SEL	232
++#define CLK_TOP_SENINF2_SEL	233
++#define CLK_TOP_SENINF3_SEL	234
++
++/* CAMSYS_MAIN gates (clk-mt6893-cam.c) */
++#define CLK_CAM_M_LARB13		0
++#define CLK_CAM_M_DFP_VAD	1
++#define CLK_CAM_M_LARB14	2
++#define CLK_CAM_M_LARB15	3
++#define CLK_CAM_M_CAM		4
++#define CLK_CAM_M_CAMTG		5
++#define CLK_CAM_M_SENINF	6
++#define CLK_CAM_M_CAMSV0	7
++#define CLK_CAM_M_CAMSV1	8
++#define CLK_CAM_M_CAMSV2	9
++#define CLK_CAM_M_CAMSV3	10
++#define CLK_CAM_M_CCU0		11
++#define CLK_CAM_M_CCU1		12
++#define CLK_CAM_M_MRAW0		13
++#define CLK_CAM_M_MRAW1		14
++#define CLK_CAM_M_FAKE_ENG	15
++
++#define CLK_CAM_RA_LARBX	0
++#define CLK_CAM_RA_CAM		1
++#define CLK_CAM_RA_CAMTG	2
++#define CLK_CAM_RB_LARBX	0
++#define CLK_CAM_RB_CAM		1
++#define CLK_CAM_RB_CAMTG	2
++#define CLK_CAM_RC_LARBX	0
++#define CLK_CAM_RC_CAM		1
++#define CLK_CAM_RC_CAMTG	2
++
+ #define CLK_IFRAO_PMIC_TMR	0
+ #define CLK_IFRAO_PMIC_AP		1
+ #define CLK_IFRAO_THERM		4

@@ -1,0 +1,498 @@
+Subject: arm64: dts: op6893-21881: add camera nodes and power
+
+Wire the Nord 2T camera stack in DT: I2C buses and pinctrl, fan53870
+LDOs for the rear and front sensors, CAM clocks and power domains, and
+SENINF routes for the IMX355 (CSI port 1), IMX766 (3-lane C-PHY port 2,
+AK7377 VCM) and IMX615 (CSI port 0) cameras.
+
+---
+ .../dts/mediatek/mt6893-op6893-21881-boot.dts |   4 +-
+ .../dts/mediatek/mt6893-op6893-camera.dtsi    | 460 ++++++++++++++++++
+ 2 files changed, 463 insertions(+), 1 deletion(-)
+ create mode 100644 arch/arm64/boot/dts/mediatek/mt6893-op6893-camera.dtsi
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+index 9fd3de32b..106a35f67 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+@@ -274,7 +274,7 @@ afe: audio-controller {
+ };
+ 
+ / {
+-	i2c-speaker {
++	i2c_fan: i2c-speaker {
+ 		compatible = "i2c-gpio";
+ 		sda-gpios = <&pio 123 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+ 		scl-gpios = <&pio 122 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+@@ -486,3 +486,5 @@ &cpu6 {
+ &cpu7 {
+ 	cpu-idle-states = <&cpuoff_b &clusteroff_b>;
+ };
++
++#include "mt6893-op6893-camera.dtsi"
+diff --git a/arch/arm64/boot/dts/mediatek/mt6893-op6893-camera.dtsi b/arch/arm64/boot/dts/mediatek/mt6893-op6893-camera.dtsi
+new file mode 100644
+index 000000000..10931a2e5
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/mt6893-op6893-camera.dtsi
+@@ -0,0 +1,460 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * OnePlus Nord 2T (21881) camera: I2C buses, IMX355 (cam2) sensor and camera
++ * power. Values from OnePlusOSS mt6893 branch
++ * oneplus/mt6893_14_14.0.0_nord_2t_5g @ a5cdca1:
++ *  - cust_oplus21881_camera.dtsi: GPIO29 fan53870 enable, GPIO145 cam2 reset,
++ *    GPIO151 CMMCLK2, GPIO139/140 = I2C4, GPIO122/123 = I2C8.
++ *  - oplus6893_21881.dts: fan53870@35 on i2c8.
++ */
++#include <dt-bindings/clock/mt6893-clk.h>
++#include <dt-bindings/media/video-interfaces.h>
++#include <dt-bindings/power/mediatek,mt6893-power.h>
++
++
++&pio {
++	camera_fan_pins: camera-fan-pins {
++		pins-gpio {
++			pinmux = <PINMUX_GPIO29__FUNC_GPIO29>;
++		};
++	};
++
++	imx355_pins: imx355-pins {
++		pins-gpio {
++			pinmux = <PINMUX_GPIO145__FUNC_GPIO145>;
++		};
++
++		pins-mclk {
++			pinmux = <PINMUX_GPIO151__FUNC_CMMCLK2>;
++			drive-strength = <2>;
++		};
++	};
++
++	imx766_pins: imx766-pins {
++		pins-gpio {
++			pinmux = <PINMUX_GPIO144__FUNC_GPIO144>;
++		};
++
++		pins-mclk {
++			pinmux = <PINMUX_GPIO150__FUNC_CMMCLK1>;
++			drive-strength = <2>;
++		};
++	};
++
++	imx615_pins: imx615-pins {
++		pins-gpio {
++			pinmux = <PINMUX_GPIO143__FUNC_GPIO143>;
++		};
++
++		pins-mclk {
++			pinmux = <PINMUX_GPIO149__FUNC_CMMCLK0>;
++			drive-strength = <2>;
++		};
++	};
++
++	cam0_avdd_pins: cam0-avdd-pins {
++		pins-gpio {
++			pinmux = <PINMUX_GPIO146__FUNC_GPIO146>;
++		};
++	};
++
++	cam0_dvdd_pins: cam0-dvdd-pins {
++		pins-gpio {
++			pinmux = <PINMUX_GPIO133__FUNC_GPIO133>;
++		};
++	};
++
++	cam0_dvdd1_pins: cam0-dvdd1-pins {
++		pins-gpio {
++			pinmux = <PINMUX_GPIO186__FUNC_GPIO186>;
++		};
++	};
++
++	i2c2_cam_pins: i2c2-cam-pins {
++		pins-bus {
++			pinmux = <PINMUX_GPIO141__FUNC_GPIO141>,
++				 <PINMUX_GPIO142__FUNC_GPIO142>;
++			input-enable;
++			bias-pull-up;
++		};
++	};
++
++	i2c4_cam_pins: i2c4-cam-pins {
++		pins-bus {
++			pinmux = <PINMUX_GPIO139__FUNC_GPIO139>,
++				 <PINMUX_GPIO140__FUNC_GPIO140>;
++			input-enable;
++			bias-pull-up;
++		};
++	};
++
++	i2c8_cam_pins: i2c8-cam-pins {
++		pins-bus {
++			pinmux = <PINMUX_GPIO122__FUNC_GPIO122>,
++				 <PINMUX_GPIO123__FUNC_GPIO123>;
++			input-enable;
++			bias-pull-up;
++		};
++	};
++};
++
++/* MT6359 camera IO rail (vendor mt_pmic_vcamio_ldo_reg, 1.8 V). */
++&pwrap {
++	pmic {
++		regulators {
++			mt_pmic_vcamio_ldo_reg: ldo_vcamio {
++				regulator-name = "vcamio";
++				regulator-min-microvolt = <1700000>;
++				regulator-max-microvolt = <1900000>;
++			};
++		};
++	};
++};
++
++/*
++ * The OP6893 LK handoff tree does not include mt6893.dtsi, so provide the
++ * camera I2C bus as a bit-banged i2c-gpio master first (the MTK I2C masters
++ * timed out on the first bring-up iteration; pins from vendor DTS:
++ * I2C4 = GPIO139/140). I2C8 (GPIO122/123) is the existing i2c_fan (i2c-speaker)
++ * bus, shared with the speaker amplifiers at 0x34/0x37; fan53870 is at 0x35.
++ */
++/ {
++	i2c4_cam: i2c-camera {
++		compatible = "i2c-gpio";
++		sda-gpios = <&pio 140 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		scl-gpios = <&pio 139 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		i2c-gpio,delay-us = <5>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&i2c4_cam_pins>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	/* cam0 (IMX766) bus: vendor I2C2 on GPIO141/142. */
++	i2c2_cam: i2c-camera2 {
++		compatible = "i2c-gpio";
++		sda-gpios = <&pio 142 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		scl-gpios = <&pio 141 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		i2c-gpio,delay-us = <2>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&i2c2_cam_pins>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	/*
++	 * cam0 core rails: the vendor board gates fixed rails with these GPIOs.
++	 * OIS (GPIO6) and AFVDD (fan LDO6) are intentionally not enabled for
++	 * initial raw bring-up; no VCM/OIS commands are issued.
++	 */
++	cam0_avdd: regulator-cam0-avdd {
++		compatible = "regulator-fixed";
++		regulator-name = "cam0-avdd-1p8";
++		regulator-min-microvolt = <1800000>;
++		regulator-max-microvolt = <1800000>;
++		gpios = <&pio 146 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <2000>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&cam0_avdd_pins>;
++	};
++
++	cam0_dvdd: regulator-cam0-dvdd {
++		compatible = "regulator-fixed";
++		regulator-name = "cam0-dvdd";
++		regulator-min-microvolt = <1200000>;
++		regulator-max-microvolt = <1200000>;
++		gpios = <&pio 133 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <2000>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&cam0_dvdd_pins>;
++	};
++
++	cam0_dvdd1: regulator-cam0-dvdd1 {
++		compatible = "regulator-fixed";
++		regulator-name = "cam0-dvdd1";
++		regulator-min-microvolt = <1200000>;
++		regulator-max-microvolt = <1200000>;
++		gpios = <&pio 186 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <4000>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&cam0_dvdd1_pins>;
++	};
++
++};
++
++/* Camera power domain (CAM, index 19) and CAMSYS clock gates. */
++&spm {
++	cam_pd: power-domain@MT6893_POWER_DOMAIN_CAM {
++		reg = <MT6893_POWER_DOMAIN_CAM>;
++		clocks = <&topckgen CLK_TOP_CAM_SEL>,
++			 <&camsys_main_clk CLK_CAM_M_LARB14>,
++			 <&camsys_main_clk CLK_CAM_M_CAM>,
++			 <&camsys_main_clk CLK_CAM_M_SENINF>,
++			 <&camsys_main_clk CLK_CAM_M_CAMSV0>;
++		clock-names = "cam", "cam-0", "cam-1", "cam-2", "cam-3";
++		#power-domain-cells = <0>;
++		mediatek,infracfg = <&ufs_infracfg>;
++	};
++};
++
++&{/soc} {
++	camsys_main_clk: syscon@1a000000 {
++		compatible = "mediatek,mt6893-camsys_main", "syscon";
++		reg = <0 0x1a000000 0 0x1000>;
++		#clock-cells = <1>;
++		clocks = <&topckgen CLK_TOP_CAM_SEL>;
++		clock-names = "cam";
++		assigned-clocks = <&topckgen CLK_TOP_CAM_SEL>;
++		/*
++		 * 624 MHz CAM clock (vendor cam_step 2) is required for IMX766
++		 * 4096x3072 capture: 416 MHz is below the 478.9 MHz pixel clock
++		 * at 798.17 MHz C-PHY, making the SENINF clock divider go negative
++		 * and CAMSV fail with TG/IMGO errors.
++		 */
++		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_D4>;
++	};
++
++	seninf: seninf@1a004000 {
++		compatible = "mediatek,mt6893-seninf";
++		reg = <0 0x1a004000 0 0xa000>,
++		      <0 0x11c80000 0 0x10000>;
++		reg-names = "base", "ana";
++		power-domains = <&spm MT6893_POWER_DOMAIN_CAM>;
++		clocks = <&camsys_main_clk CLK_CAM_M_SENINF>,
++			 <&topckgen CLK_TOP_SENINF_SEL>;
++		clock-names = "camsys", "top_mux";
++		assigned-clocks = <&topckgen CLK_TOP_SENINF_SEL>;
++		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_D6_D2>;
++
++		ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@0 {
++				reg = <0>;
++				seninf_in0_ep: endpoint {
++					remote-endpoint = <&imx355_out>;
++					bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
++					clock-lanes = <0>;
++					data-lanes = <1 2 3 4>;
++					/* IMX355 route: CSI port 1, MUX 0, CAM MUX 3. */
++					mediatek,csi-port = <1>;
++					mediatek,seninf-mux = <0>;
++					mediatek,cam-mux = <3>;
++					mediatek,pixel-mode = <0>;
++					mediatek,settle-delay = <0x10>;
++					mediatek,hs-trail = <0x34>;
++				};
++			};
++
++			port@1 {
++				reg = <1>;
++				seninf_in1_ep: endpoint {
++					remote-endpoint = <&imx766_out>;
++					data-lanes = <1 2 3>;
++					bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
++					/* cam0: CSI port 2, MUX 0, CAM MUX 3 (verified on hardware). */
++					mediatek,csi-port = <2>;
++					mediatek,seninf-mux = <0>;
++					mediatek,cam-mux = <3>;
++					mediatek,pixel-mode = <0>;
++					mediatek,settle-delay = <0x10>;
++					mediatek,hs-trail = <0x10>;
++					mediatek,cphy-settle-delay = <0x10>;
++				};
++			};
++
++			port@2 {
++				reg = <2>;
++				seninf_in2_ep: endpoint {
++					remote-endpoint = <&imx615_out>;
++					bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
++					clock-lanes = <0>;
++					data-lanes = <1 2 3 4>;
++					/* cam1: CSI port 0, MUX 0, CAM MUX 3. */
++					mediatek,csi-port = <0>;
++					mediatek,seninf-mux = <0>;
++					mediatek,cam-mux = <3>;
++					mediatek,pixel-mode = <0>;
++					mediatek,settle-delay = <0x10>;
++					mediatek,hs-trail = <0x16>;
++				};
++			};
++
++			port@4 {
++				reg = <4>;
++				seninf_out0_ep: endpoint {
++					remote-endpoint = <&camsv0_ep>;
++				};
++			};
++		};
++	};
++
++	camsv0: camsv@1a090000 {
++		compatible = "mediatek,mt6893-camsv";
++		reg = <0 0x1a090010 0 0x40>,	/* top */
++		      <0 0x1a090420 0 0x28>,	/* IMGO */
++		      <0 0x1a090120 0 0x90>,	/* TG */
++		      <0 0x1a002000 0 0x1000>;	/* LARB14 */
++		reg-names = "top", "imgo", "tg", "larb";
++		interrupts = <GIC_SPI 323 IRQ_TYPE_LEVEL_HIGH>;
++		power-domains = <&spm MT6893_POWER_DOMAIN_CAM>;
++		clocks = <&camsys_main_clk CLK_CAM_M_CAM>,
++			 <&camsys_main_clk CLK_CAM_M_CAMTG>,
++			 <&camsys_main_clk CLK_CAM_M_CAMSV0>,
++			 <&camsys_main_clk CLK_CAM_M_LARB14>;
++		clock-names = "cam", "camtg", "camsv", "larb";
++
++		ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@0 {
++				reg = <0>;
++				camsv0_ep: endpoint {
++					remote-endpoint = <&seninf_out0_ep>;
++				};
++			};
++		};
++	};
++};
++
++&i2c_fan {
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c8_cam_pins>;
++
++	fan53870: fan53870@35 {
++		compatible = "nord2t,fan53870";
++		reg = <0x35>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&camera_fan_pins>;
++		enable-gpios = <&pio 29 GPIO_ACTIVE_HIGH>;
++
++		fan_ldo4: ldo4 {
++			regulator-name = "cam2-avdd";
++		};
++
++		fan_ldo2: ldo2 {
++			regulator-name = "cam2-dvdd";
++		};
++
++		fan_ldo3: ldo3 {
++			regulator-name = "cam0-avdd1";
++		};
++
++		fan_ldo6: ldo6 {
++			regulator-name = "cam0-afvdd";
++		};
++
++		fan_ldo7: ldo7 {
++			regulator-name = "cam1-avdd";
++		};
++
++		fan_ldo1: ldo1 {
++			regulator-name = "cam1-dvdd";
++		};
++	};
++};
++
++&i2c4_cam {
++	imx355: sensor@1a {
++		compatible = "sony,imx355";
++		reg = <0x1a>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&imx355_pins>;
++		clocks = <&topckgen CLK_TOP_CAMTG3_SEL>;
++		clock-names = "mclk";
++		clock-frequency = <24000000>;
++		assigned-clocks = <&topckgen CLK_TOP_CAMTG3_SEL>;
++		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_192M_D8>;
++		avdd-supply = <&fan_ldo4>;
++		dvdd-supply = <&fan_ldo2>;
++		dovdd-supply = <&mt_pmic_vcamio_ldo_reg>;
++		reset-gpios = <&pio 145 GPIO_ACTIVE_LOW>;
++
++		port {
++			imx355_out: endpoint {
++				remote-endpoint = <&seninf_in0_ep>;
++				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
++				clock-lanes = <0>;
++				data-lanes = <1 2 3 4>;
++				link-frequencies = /bits/ 64 <360000000>;
++			};
++		};
++	};
++
++	imx615: sensor@10 {
++		compatible = "sony,imx615";
++		reg = <0x10>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&imx615_pins>;
++		power-domains = <&spm MT6893_POWER_DOMAIN_CAM>;
++		clocks = <&topckgen CLK_TOP_CAMTG_SEL>,
++			 <&camsys_main_clk CLK_CAM_M_CAMTG>;
++		clock-names = "mclk", "mclk-gate";
++		clock-frequency = <24000000>;
++		assigned-clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
++		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_192M_D8>;
++		avdd-supply = <&fan_ldo7>;
++		dvdd-supply = <&fan_ldo1>;
++		dovdd-supply = <&mt_pmic_vcamio_ldo_reg>;
++		reset-gpios = <&pio 143 GPIO_ACTIVE_LOW>;
++
++		port {
++			imx615_out: endpoint {
++				remote-endpoint = <&seninf_in2_ep>;
++				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
++				clock-lanes = <0>;
++				data-lanes = <1 2 3 4>;
++				link-frequencies = /bits/ 64 <284400000 267320000>;
++			};
++		};
++	};
++};
++
++&i2c2_cam {
++	imx766: sensor@10 {
++		compatible = "sony,imx766";
++		reg = <0x10>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&imx766_pins>;
++		power-domains = <&spm MT6893_POWER_DOMAIN_CAM>;
++		clocks = <&topckgen CLK_TOP_CAMTG2_SEL>,
++			 <&camsys_main_clk CLK_CAM_M_CAMTG>;
++		clock-names = "mclk", "mclk-gate";
++		clock-frequency = <24000000>;
++		assigned-clocks = <&topckgen CLK_TOP_CAMTG2_SEL>;
++		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_192M_D8>;
++		avdd1-supply = <&fan_ldo3>;
++		avdd-supply = <&cam0_avdd>;
++		dvdd-supply = <&cam0_dvdd>;
++		dvdd1-supply = <&cam0_dvdd1>;
++		dovdd-supply = <&mt_pmic_vcamio_ldo_reg>;
++		reset-gpios = <&pio 144 GPIO_ACTIVE_LOW>;
++		lens-focus = <&ak7377>;
++
++		port {
++			imx766_out: endpoint {
++				remote-endpoint = <&seninf_in1_ep>;
++				data-lanes = <1 2 3>;
++				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
++				link-frequencies = /bits/ 64 <517030000 798170000>;
++			};
++		};
++	};
++
++	/*
++	 * IMX766 voice-coil motor (AK7377AF): AFVDD is fan53870 LDO6 at
++	 * 2.8 V; I/O rail is the shared 1.8 V camera vcamio supply. OIS GPIO6
++	 * is not connected or driven here.
++	 */
++	ak7377: camera-lens@c {
++		compatible = "asahi-kasei,ak7377";
++		reg = <0x0c>;
++		vdd-supply = <&fan_ldo6>;
++		vio-supply = <&mt_pmic_vcamio_ldo_reg>;
++	};
++};
