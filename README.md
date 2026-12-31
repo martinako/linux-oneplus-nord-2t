@@ -26,7 +26,8 @@ It is not an emulator, Termux or a container inside Android. OnePlus' own bootlo
 | Battery | ✅ | About 7 hours with the screen on |
 | Charging | ⚠️ | Slow (300 mA), not controlled from Linux |
 | Vibration | ⚠️ | From the command line only |
-| Microphone, automatic rotation, hardware video decoding | ❌ | |
+| Microphone | ✅ | Main mic, visible in PipeWire and desktop audio settings |
+| Automatic rotation, hardware video decoding | ❌ | |
 | Calls, mobile data, cameras, GPS | ❌ | Not worked on |
 
 ## Install it

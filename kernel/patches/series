@@ -11,3 +11,5 @@
 0011-cpu-throttling.patch
 0012-cpuidle.patch
 0013-haptic.patch
+0020-audio-mic.patch
+0021-audio-mic-gain-settle.patch

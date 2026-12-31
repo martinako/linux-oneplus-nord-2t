@@ -1,0 +1,828 @@
+Subject: ASoC: op6893: add MT6359 microphone capture and playback constraints
+
+Add the MT6359 audio-codec child node, MTKAIF pinctrl states, UL1 capture
+front end/backend links and OPlus capture quirks (VAUD18 always-on,
+2.5 V mic bias, DCC preamp enable and ADC RC calibration). Constrain
+playback to 48 kHz stereo because the AW882xx amplifiers only lock at
+48 kHz with both I2S slots.
+
+---
+ .../dts/mediatek/mt6893-op6893-21881-boot.dts | 130 +++++++-
+ sound/soc/codecs/mt6359.c                     | 180 ++++++++---
+ sound/soc/codecs/mt6359.h                     |   2 +
+ sound/soc/mediatek/mt8192/mt6893-mt6359.c     | 280 +++++++++++++++++-
+ 4 files changed, 535 insertions(+), 57 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+index 9fd3de32b..4e28d037d 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+@@ -198,6 +198,114 @@ pins {
+ 			bias-disable;
+ 		};
+ 	};
++
++	aud_clk_mosi_off_pins: aud-clk-mosi-off-pins {
++		pins {
++			pinmux = <PINMUX_GPIO214__FUNC_GPIO214>,
++				 <PINMUX_GPIO215__FUNC_GPIO215>;
++			input-enable;
++			bias-pull-down;
++		};
++	};
++
++	aud_clk_mosi_on_pins: aud-clk-mosi-on-pins {
++		pins {
++			pinmux = <PINMUX_GPIO214__FUNC_AUD_CLK_MOSI>,
++				 <PINMUX_GPIO215__FUNC_AUD_SYNC_MOSI>;
++			input-schmitt-enable;
++			bias-disable;
++		};
++	};
++
++	aud_dat_mosi_off_pins: aud-dat-mosi-off-pins {
++		pins {
++			pinmux = <PINMUX_GPIO216__FUNC_GPIO216>,
++				 <PINMUX_GPIO217__FUNC_GPIO217>;
++			input-enable;
++			bias-pull-down;
++		};
++	};
++
++	aud_dat_mosi_on_pins: aud-dat-mosi-on-pins {
++		pins {
++			pinmux = <PINMUX_GPIO216__FUNC_AUD_DAT_MOSI0>,
++				 <PINMUX_GPIO217__FUNC_AUD_DAT_MOSI1>;
++			input-schmitt-enable;
++			bias-disable;
++		};
++	};
++
++	aud_dat_miso_off_pins: aud-dat-miso-off-pins {
++		pins {
++			pinmux = <PINMUX_GPIO218__FUNC_GPIO218>,
++				 <PINMUX_GPIO219__FUNC_GPIO219>;
++			input-enable;
++			bias-pull-down;
++		};
++	};
++
++	aud_dat_miso_on_pins: aud-dat-miso-on-pins {
++		pins {
++			pinmux = <PINMUX_GPIO218__FUNC_AUD_DAT_MISO0>,
++				 <PINMUX_GPIO219__FUNC_AUD_DAT_MISO1>;
++			input-schmitt-enable;
++			bias-disable;
++		};
++	};
++
++	aud_dat_mosi_ch34_off_pins: aud-dat-mosi-ch34-off-pins {
++		pins {
++			pinmux = <PINMUX_GPIO196__FUNC_GPIO196>;
++			input-enable;
++			bias-pull-down;
++		};
++	};
++
++	aud_dat_mosi_ch34_on_pins: aud-dat-mosi-ch34-on-pins {
++		pins {
++			pinmux = <PINMUX_GPIO196__FUNC_AUD_DAT_MOSI2>;
++			input-schmitt-enable;
++			bias-disable;
++		};
++	};
++
++	aud_dat_miso_ch34_off_pins: aud-dat-miso-ch34-off-pins {
++		pins {
++			pinmux = <PINMUX_GPIO199__FUNC_GPIO199>;
++			input-enable;
++			bias-pull-down;
++		};
++	};
++
++	aud_dat_miso_ch34_on_pins: aud-dat-miso-ch34-on-pins {
++		pins {
++			pinmux = <PINMUX_GPIO199__FUNC_AUD_DAT_MISO2>;
++			input-schmitt-enable;
++			bias-disable;
++		};
++	};
++};
++
++&{/soc/pwrap@10026000/pmic} {
++	vs1-ldo1-supply = <&mt6359_vs1>;
++
++	regulators {
++		/* Audio analog LDO: MT6359 codec/digital capture path. */
++		ldo_vaud18 {
++			regulator-name = "vaud18";
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <1800000>;
++			regulator-always-on;
++		};
++	};
++
++	audio-codec {
++		compatible = "mediatek,mt6359-codec";
++		mediatek,mic-type-0 = <3>; /* DCC */
++		mediatek,mic-type-2 = <3>; /* DCC */
++		mediatek,micbias0-mv = <2500>;
++		mediatek,micbias2-mv = <2500>;
++	};
+ };
+ 
+ &{/soc} {
+@@ -311,10 +419,26 @@ sound {
+ 		compatible = "mediatek,mt6893-mt6359";
+ 		model = "Nord 2T";
+ 		mediatek,platform = <&afe>;
+-		pinctrl-names = "default", "aud_gpio_i2s3_off", "aud_gpio_i2s3_on";
++		pinctrl-names = "default",
++				"aud_clk_mosi_off", "aud_clk_mosi_on",
++				"aud_dat_mosi_off", "aud_dat_mosi_on",
++				"aud_dat_miso_off", "aud_dat_miso_on",
++				"aud_gpio_i2s3_off", "aud_gpio_i2s3_on",
++				"aud_dat_mosi_ch34_off", "aud_dat_mosi_ch34_on",
++				"aud_dat_miso_ch34_off", "aud_dat_miso_ch34_on";
+ 		pinctrl-0 = <&i2s3_off_pins>;
+-		pinctrl-1 = <&i2s3_off_pins>;
+-		pinctrl-2 = <&i2s3_on_pins>;
++		pinctrl-1 = <&aud_clk_mosi_off_pins>;
++		pinctrl-2 = <&aud_clk_mosi_on_pins>;
++		pinctrl-3 = <&aud_dat_mosi_off_pins>;
++		pinctrl-4 = <&aud_dat_mosi_on_pins>;
++		pinctrl-5 = <&aud_dat_miso_off_pins>;
++		pinctrl-6 = <&aud_dat_miso_on_pins>;
++		pinctrl-7 = <&i2s3_off_pins>;
++		pinctrl-8 = <&i2s3_on_pins>;
++		pinctrl-9 = <&aud_dat_mosi_ch34_off_pins>;
++		pinctrl-10 = <&aud_dat_mosi_ch34_on_pins>;
++		pinctrl-11 = <&aud_dat_miso_ch34_off_pins>;
++		pinctrl-12 = <&aud_dat_miso_ch34_on_pins>;
+ 
+ 		speaker-codecs {
+ 			sound-dai = <&speaker_l>, <&speaker_r>;
+diff --git a/sound/soc/codecs/mt6359.c b/sound/soc/codecs/mt6359.c
+index b15bdb15d..f7951d7a1 100644
+--- a/sound/soc/codecs/mt6359.c
++++ b/sound/soc/codecs/mt6359.c
+@@ -1371,10 +1371,10 @@ static int mt_mic_bias_0_event(struct snd_soc_dapm_widget *w,
+ 		/* DMIC enable */
+ 		regmap_write(priv->regmap,
+ 			     MT6359_AUDENC_ANA_CON14, 0x0004);
+-		/* MISBIAS0 = 1P9V */
++		/* MISBIAS0 (board selects 2.5 V on this phone) */
+ 		regmap_update_bits(priv->regmap, MT6359_AUDENC_ANA_CON15,
+ 				   RG_AUDMICBIAS0VREF_MASK_SFT,
+-				   MIC_BIAS_1P9 << RG_AUDMICBIAS0VREF_SFT);
++				   priv->micb0_val << RG_AUDMICBIAS0VREF_SFT);
+ 		/* normal power select */
+ 		regmap_update_bits(priv->regmap, MT6359_AUDENC_ANA_CON15,
+ 				   RG_AUDMICBIAS0LOWPEN_MASK_SFT,
+@@ -1455,10 +1455,10 @@ static int mt_mic_bias_2_event(struct snd_soc_dapm_widget *w,
+ 			break;
+ 		}
+ 
+-		/* MISBIAS2 = 1P9V */
++		/* MISBIAS2 (board selects 2.5 V on this phone) */
+ 		regmap_update_bits(priv->regmap, MT6359_AUDENC_ANA_CON17,
+ 				   RG_AUDMICBIAS2VREF_MASK_SFT,
+-				   MIC_BIAS_1P9 << RG_AUDMICBIAS2VREF_SFT);
++				   priv->micb2_val << RG_AUDMICBIAS2VREF_SFT);
+ 		/* normal power select */
+ 		regmap_update_bits(priv->regmap, MT6359_AUDENC_ANA_CON17,
+ 				   RG_AUDMICBIAS2LOWPEN_MASK_SFT,
+@@ -1559,6 +1559,55 @@ static int mt_ul_src_34_dmic_event(struct snd_soc_dapm_widget *w,
+ 	return 0;
+ }
+ 
++/*
++ * OPlus workaround for a silent DCC microphone (ALPS07475854): if the ADC
++ * RC calibration landed on either rail, toggle the ADC power-up bit once to
++ * restart calibration before capture begins.
++ */
++static int mt6359_rc_reset(struct mt6359_priv *priv, int ch)
++{
++	unsigned int reg, reg_shift, reg_reset, reg_value, rc;
++
++	switch (ch) {
++	case 1:
++		reg = MT6359_AUDENC_ANA_CON10;
++		reg_shift = 0;
++		reg_reset = MT6359_AUDENC_ANA_CON0;
++		break;
++	case 2:
++		reg = MT6359_AUDENC_ANA_CON10;
++		reg_shift = 8;
++		reg_reset = MT6359_AUDENC_ANA_CON1;
++		break;
++	case 3:
++		reg = MT6359_AUDENC_ANA_CON9;
++		reg_shift = 6;
++		reg_reset = MT6359_AUDENC_ANA_CON2;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	usleep_range(500, 520);
++	regmap_read(priv->regmap, reg, &reg_value);
++	rc = (reg_value >> reg_shift) & 0x1f;
++	dev_dbg(priv->dev, "%s(), ch%d rc=0x%x reg=0x%x\n",
++		__func__, ch, rc, reg_value);
++	if (rc == 0 || rc == 0x1f) {
++		const unsigned int pwr_mask = BIT(RG_AUDADCLPWRUP_SFT);
++
++		/* Disable then re-enable the audio ADC to restart RC calibration. */
++		regmap_update_bits(priv->regmap, reg_reset, pwr_mask, 0);
++		regmap_update_bits(priv->regmap, reg_reset, pwr_mask, pwr_mask);
++		regmap_read(priv->regmap, MT6359_AUDENC_ANA_CON10, &reg_value);
++		dev_dbg(priv->dev, "%s(), ch%d CON10=0x%x after reset\n",
++			__func__, ch, reg_value);
++	}
++	usleep_range(500, 520);
++
++	return 0;
++}
++
+ static int mt_adc_l_event(struct snd_soc_dapm_widget *w,
+ 			  struct snd_kcontrol *kcontrol,
+ 			  int event)
+@@ -1570,7 +1619,7 @@ static int mt_adc_l_event(struct snd_soc_dapm_widget *w,
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_POST_PMU:
+-		usleep_range(100, 120);
++		mt6359_rc_reset(priv, 1);
+ 		/* Audio L preamplifier DCC precharge off */
+ 		regmap_update_bits(priv->regmap, MT6359_AUDENC_ANA_CON0,
+ 				   RG_AUDPREAMPLDCPRECHARGE_MASK_SFT,
+@@ -1594,7 +1643,7 @@ static int mt_adc_r_event(struct snd_soc_dapm_widget *w,
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_POST_PMU:
+-		usleep_range(100, 120);
++		mt6359_rc_reset(priv, 2);
+ 		/* Audio R preamplifier DCC precharge off */
+ 		regmap_update_bits(priv->regmap, MT6359_AUDENC_ANA_CON1,
+ 				   RG_AUDPREAMPRDCPRECHARGE_MASK_SFT,
+@@ -1618,7 +1667,7 @@ static int mt_adc_3_event(struct snd_soc_dapm_widget *w,
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_POST_PMU:
+-		usleep_range(100, 120);
++		mt6359_rc_reset(priv, 3);
+ 		/* Audio R preamplifier DCC precharge off */
+ 		regmap_update_bits(priv->regmap, MT6359_AUDENC_ANA_CON2,
+ 				   RG_AUDPREAMP3DCPRECHARGE_MASK_SFT,
+@@ -1708,18 +1757,9 @@ static int mt_pga_l_event(struct snd_soc_dapm_widget *w,
+ 				   RG_AUDPREAMPLGAIN_MASK_SFT,
+ 				   mic_gain_l << RG_AUDPREAMPLGAIN_SFT);
+ 
+-		if (IS_DCC_BASE(mic_type)) {
+-			/* L preamplifier DCCEN */
+-			regmap_update_bits(priv->regmap, MT6359_AUDENC_ANA_CON0,
+-					   RG_AUDPREAMPLDCCEN_MASK_SFT,
+-					   0x1 << RG_AUDPREAMPLDCCEN_SFT);
+-		}
+-		break;
+-	case SND_SOC_DAPM_POST_PMD:
+-		/* L preamplifier DCCEN */
+-		regmap_update_bits(priv->regmap, MT6359_AUDENC_ANA_CON0,
+-				   RG_AUDPREAMPLDCCEN_MASK_SFT,
+-				   0x0 << RG_AUDPREAMPLDCCEN_SFT);
++		/* DCCEN stays set from probe; vendor waits 1 ms here. */
++		if (IS_DCC_BASE(mic_type))
++			usleep_range(1000, 1050);
+ 		break;
+ 	default:
+ 		break;
+@@ -1767,18 +1807,9 @@ static int mt_pga_r_event(struct snd_soc_dapm_widget *w,
+ 				   RG_AUDPREAMPRGAIN_MASK_SFT,
+ 				   mic_gain_r << RG_AUDPREAMPRGAIN_SFT);
+ 
+-		if (IS_DCC_BASE(mic_type)) {
+-			/* R preamplifier DCCEN */
+-			regmap_update_bits(priv->regmap, MT6359_AUDENC_ANA_CON1,
+-					   RG_AUDPREAMPRDCCEN_MASK_SFT,
+-					   0x1 << RG_AUDPREAMPRDCCEN_SFT);
+-		}
+-		break;
+-	case SND_SOC_DAPM_POST_PMD:
+-		/* R preamplifier DCCEN */
+-		regmap_update_bits(priv->regmap, MT6359_AUDENC_ANA_CON1,
+-				   RG_AUDPREAMPRDCCEN_MASK_SFT,
+-				   0x0 << RG_AUDPREAMPRDCCEN_SFT);
++		/* DCCEN stays set from probe; vendor waits 1 ms here. */
++		if (IS_DCC_BASE(mic_type))
++			usleep_range(1000, 1050);
+ 		break;
+ 	default:
+ 		break;
+@@ -1823,18 +1854,9 @@ static int mt_pga_3_event(struct snd_soc_dapm_widget *w,
+ 				   RG_AUDPREAMP3GAIN_MASK_SFT,
+ 				   mic_gain_3 << RG_AUDPREAMP3GAIN_SFT);
+ 
+-		if (IS_DCC_BASE(mic_type)) {
+-			/* 3 preamplifier DCCEN */
+-			regmap_update_bits(priv->regmap, MT6359_AUDENC_ANA_CON2,
+-					   RG_AUDPREAMP3DCCEN_MASK_SFT,
+-					   0x1 << RG_AUDPREAMP3DCCEN_SFT);
+-		}
+-		break;
+-	case SND_SOC_DAPM_POST_PMD:
+-		/* 3 preamplifier DCCEN */
+-		regmap_update_bits(priv->regmap, MT6359_AUDENC_ANA_CON2,
+-				   RG_AUDPREAMP3DCCEN_MASK_SFT,
+-				   0x0 << RG_AUDPREAMP3DCCEN_SFT);
++		/* DCCEN stays set from probe; vendor waits 1 ms here. */
++		if (IS_DCC_BASE(mic_type))
++			usleep_range(1000, 1050);
+ 		break;
+ 	default:
+ 		break;
+@@ -2750,6 +2772,26 @@ static struct snd_soc_dai_driver mt6359_dai_driver[] = {
+ 	},
+ };
+ 
++/*
++ * OPlus workaround for a silent DCC microphone (ALPS07475854): keep the
++ * DCC preamplifier enable set from probe instead of toggling it per stream.
++ */
++static void mt6359_mic_type_default_init(struct mt6359_priv *priv)
++{
++	if (IS_DCC_BASE(priv->mux_select[MUX_MIC_TYPE_0]))
++		regmap_update_bits(priv->regmap, MT6359_AUDENC_ANA_CON0,
++				   RG_AUDPREAMPLDCCEN_MASK_SFT,
++				   0x1 << RG_AUDPREAMPLDCCEN_SFT);
++	if (IS_DCC_BASE(priv->mux_select[MUX_MIC_TYPE_1]))
++		regmap_update_bits(priv->regmap, MT6359_AUDENC_ANA_CON1,
++				   RG_AUDPREAMPRDCCEN_MASK_SFT,
++				   0x1 << RG_AUDPREAMPRDCCEN_SFT);
++	if (IS_DCC_BASE(priv->mux_select[MUX_MIC_TYPE_2]))
++		regmap_update_bits(priv->regmap, MT6359_AUDENC_ANA_CON2,
++				   RG_AUDPREAMP3DCCEN_MASK_SFT,
++				   0x1 << RG_AUDPREAMP3DCCEN_SFT);
++}
++
+ static int mt6359_codec_init_reg(struct snd_soc_component *cmpnt)
+ {
+ 	struct mt6359_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+@@ -2787,6 +2829,7 @@ static int mt6359_codec_init_reg(struct snd_soc_component *cmpnt)
+ 	mt6359_set_gpio_driving(priv);
+ 	mt6359_reset_playback_gpio(priv);
+ 	mt6359_reset_capture_gpio(priv);
++	mt6359_mic_type_default_init(priv);
+ 
+ 	/* hp hifi mode, default normal mode */
+ 	priv->hp_hifi_mode = 0;
+@@ -2859,9 +2902,35 @@ static const struct snd_soc_component_driver mt6359_soc_component_driver = {
+ 	.endianness = 1,
+ };
+ 
++static int mt6359_get_mic_bias_val(int micb_mv)
++{
++	switch (micb_mv) {
++	case 1700:
++		return MIC_BIAS_1P7;
++	case 1800:
++		return MIC_BIAS_1P8;
++	case 1900:
++		return MIC_BIAS_1P9;
++	case 2000:
++		return MIC_BIAS_2P0;
++	case 2100:
++		return MIC_BIAS_2P1;
++	case 2500:
++		return MIC_BIAS_2P5;
++	case 2600:
++		return MIC_BIAS_2P6;
++	case 2700:
++		return MIC_BIAS_2P7;
++	default:
++		return -EINVAL;
++	}
++}
++
+ static int mt6359_parse_dt(struct mt6359_priv *priv)
+ {
+ 	int ret;
++	unsigned int micb_mv;
++	int val;
+ 	struct device *dev = priv->dev;
+ 	struct device_node *np;
+ 
+@@ -2901,7 +2970,6 @@ static int mt6359_parse_dt(struct mt6359_priv *priv)
+ 
+ 	ret = of_property_read_u32(np, "mediatek,mic-type-2",
+ 				   &priv->mux_select[MUX_MIC_TYPE_2]);
+-	of_node_put(np);
+ 	if (ret) {
+ 		dev_info(priv->dev,
+ 			 "%s() failed to read mic-type-2, use default (%d)\n",
+@@ -2909,6 +2977,30 @@ static int mt6359_parse_dt(struct mt6359_priv *priv)
+ 		priv->mux_select[MUX_MIC_TYPE_2] = MIC_TYPE_MUX_IDLE;
+ 	}
+ 
++	priv->micb0_val = MIC_BIAS_1P9;
++	priv->micb2_val = MIC_BIAS_1P9;
++
++	ret = of_property_read_u32(np, "mediatek,micbias0-mv", &micb_mv);
++	if (!ret) {
++		val = mt6359_get_mic_bias_val(micb_mv);
++		if (val < 0)
++			dev_warn(priv->dev, "%s() invalid micbias0-mv %u\n",
++				 __func__, micb_mv);
++		else
++			priv->micb0_val = val;
++	}
++
++	ret = of_property_read_u32(np, "mediatek,micbias2-mv", &micb_mv);
++	if (!ret) {
++		val = mt6359_get_mic_bias_val(micb_mv);
++		if (val < 0)
++			dev_warn(priv->dev, "%s() invalid micbias2-mv %u\n",
++				 __func__, micb_mv);
++		else
++			priv->micb2_val = val;
++	}
++	of_node_put(np);
++
+ 	return 0;
+ }
+ 
+diff --git a/sound/soc/codecs/mt6359.h b/sound/soc/codecs/mt6359.h
+index 296ffa7f5..042b2eb64 100644
+--- a/sound/soc/codecs/mt6359.h
++++ b/sound/soc/codecs/mt6359.h
+@@ -4272,6 +4272,8 @@ struct mt6359_priv {
+ 	int hp_gain_ctl;
+ 	int hp_hifi_mode;
+ 	int mtkaif_protocol;
++	int micb0_val;
++	int micb2_val;
+ };
+ 
+ #define CODEC_MT6359_NAME "mtk-codec-mt6359"
+diff --git a/sound/soc/mediatek/mt8192/mt6893-mt6359.c b/sound/soc/mediatek/mt8192/mt6893-mt6359.c
+index fe8c445b1..18cbaf02c 100644
+--- a/sound/soc/mediatek/mt8192/mt6893-mt6359.c
++++ b/sound/soc/mediatek/mt8192/mt6893-mt6359.c
+@@ -3,13 +3,13 @@
+  * mt6893-mt6359.c -- chopin (MT6893) speaker card.
+  *
+  * The board has no 3.5mm jack: playback leaves the AP through AFE I2S3 into a
+- * pair of CS35L41 Class-D amplifiers on i2c6 (0x40 and 0x42), one per speaker.
+- * The MT6359 PMIC codec is only needed for the microphone path and is not
+- * wired into the card yet.
++ * pair of Awinic AW882xx Class-D amplifiers, one per speaker.  Capture uses
++ * the MT6359 PMIC codec over MTKAIF: AFE ADDA -> PMIC analog/DCC microphones.
+  *
+- * This is deliberately a small card: one DPCM front end (AFE DL1) and one
+- * back end (I2S3 + the two amps).  It is modelled on mt8192's mt6359 card for
+- * the MTK plumbing and on mt8189's cs35l41 link for the codec side.
++ * This is deliberately a small card: one playback front end (AFE DL1), one
++ * capture front end (AFE UL1), an I2S3 back end for the amplifiers and an
++ * ADDA back end for the MT6359 codec.  It is modelled on mt8192's mt6359 card
++ * for the MTK plumbing and on mt8189's cs35l41 link for the codec side.
+  */
+ 
+ #include <linux/module.h>
+@@ -23,6 +23,7 @@
+ #include <sound/soc.h>
+ 
+ #include "../../codecs/cs35l41.h"
++#include "../../codecs/mt6359.h"
+ #include "../common/mtk-soc-card.h"
+ #include "../common/mtk-afe-platform-driver.h"
+ #include "../common/mtk-base-afe.h"
+@@ -41,12 +42,24 @@ SND_SOC_DAILINK_DEFS(playback1,
+ 		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+ 		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+ 
++SND_SOC_DAILINK_DEFS(capture1,
++		     DAILINK_COMP_ARRAY(COMP_CPU("UL1")),
++		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
++		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
+ /* BE: the two amps are filled in from the sound node's speaker-codecs child */
+ SND_SOC_DAILINK_DEFS(i2s3,
+ 		     DAILINK_COMP_ARRAY(COMP_CPU("I2S3")),
+ 		     DAILINK_COMP_ARRAY(COMP_EMPTY()),
+ 		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+ 
++/* BE: AFE ADDA <-> MT6359 PMIC codec (MTKAIF uplink) */
++SND_SOC_DAILINK_DEFS(primary_codec,
++		     DAILINK_COMP_ARRAY(COMP_CPU("ADDA")),
++		     DAILINK_COMP_ARRAY(COMP_CODEC("mt6359-sound",
++						   "mt6359-snd-codec-aif1")),
++		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
+ static struct device *mt6893_afe_dev;
+ 
+ static struct mtk_base_afe *mt6893_afe_from_rtd(struct snd_soc_pcm_runtime *rtd)
+@@ -175,6 +188,173 @@ static int mt6893_i2s_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 	return 0;
+ }
+ 
++static int mt6893_mt6359_mtkaif_calibration(struct snd_soc_pcm_runtime *rtd)
++{
++	struct snd_soc_component *cmpnt_afe =
++		snd_soc_rtdcom_lookup(rtd, AFE_PCM_NAME);
++	struct snd_soc_component *cmpnt_codec =
++		snd_soc_rtd_to_codec(rtd, 0)->component;
++	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt_afe);
++	struct mt8192_afe_private *afe_priv = afe->platform_priv;
++	int phase;
++	unsigned int monitor;
++	int test_done_1, test_done_2, test_done_3;
++	int cycle_1, cycle_2, cycle_3;
++	int prev_cycle_1, prev_cycle_2, prev_cycle_3;
++	int chosen_phase_1, chosen_phase_2, chosen_phase_3;
++	int counter;
++	bool mtkaif_calib_ok;
++
++	pm_runtime_get_sync(afe->dev);
++	mt8192_afe_gpio_request(afe->dev, true, MT8192_DAI_ADDA, 1);
++	mt8192_afe_gpio_request(afe->dev, true, MT8192_DAI_ADDA, 0);
++	mt8192_afe_gpio_request(afe->dev, true, MT8192_DAI_ADDA_CH34, 1);
++	mt8192_afe_gpio_request(afe->dev, true, MT8192_DAI_ADDA_CH34, 0);
++
++	mt6359_mtkaif_calibration_enable(cmpnt_codec);
++
++	/* Set clock protocol 2, as the vendor kernel does. */
++	regmap_update_bits(afe->regmap, AFE_AUD_PAD_TOP, 0xff, 0x38);
++	regmap_update_bits(afe->regmap, AFE_AUD_PAD_TOP, 0xff, 0x39);
++
++	/* Set test type to synchronizer pulse. */
++	regmap_update_bits(afe_priv->topckgen,
++			   CKSYS_AUD_TOP_CFG, 0xffff, 0x4);
++
++	mtkaif_calib_ok = true;
++	afe_priv->mtkaif_calibration_num_phase = 42;	/* mt6359: 0 ~ 42 */
++	afe_priv->mtkaif_chosen_phase[0] = -1;
++	afe_priv->mtkaif_chosen_phase[1] = -1;
++	afe_priv->mtkaif_chosen_phase[2] = -1;
++
++	for (phase = 0;
++	     phase <= afe_priv->mtkaif_calibration_num_phase &&
++	     mtkaif_calib_ok;
++	     phase++) {
++		mt6359_set_mtkaif_calibration_phase(cmpnt_codec,
++						    phase, phase, phase);
++
++		regmap_update_bits(afe_priv->topckgen,
++				   CKSYS_AUD_TOP_CFG, 0x1, 0x1);
++
++		test_done_1 = 0;
++		test_done_2 = 0;
++		test_done_3 = 0;
++		cycle_1 = -1;
++		cycle_2 = -1;
++		cycle_3 = -1;
++		counter = 0;
++		while (!test_done_1 || !test_done_2 || !test_done_3) {
++			regmap_read(afe_priv->topckgen,
++				    CKSYS_AUD_TOP_MON, &monitor);
++
++			test_done_1 = (monitor >> 28) & 0x1;
++			test_done_2 = (monitor >> 29) & 0x1;
++			test_done_3 = (monitor >> 30) & 0x1;
++			if (test_done_1)
++				cycle_1 = monitor & 0xf;
++			if (test_done_2)
++				cycle_2 = (monitor >> 4) & 0xf;
++			if (test_done_3)
++				cycle_3 = (monitor >> 8) & 0xf;
++
++			if (++counter > 10000) {
++				dev_warn(afe->dev,
++					 "MTKAIF calibration timeout: cycles %d/%d/%d monitor 0x%x\n",
++					 cycle_1, cycle_2, cycle_3, monitor);
++				mtkaif_calib_ok = false;
++				break;
++			}
++		}
++
++		regmap_update_bits(afe_priv->topckgen,
++				   CKSYS_AUD_TOP_CFG, 0x1, 0x0);
++
++		if (!mtkaif_calib_ok)
++			break;
++
++		if (phase == 0) {
++			prev_cycle_1 = cycle_1;
++			prev_cycle_2 = cycle_2;
++			prev_cycle_3 = cycle_3;
++		}
++
++		if (cycle_1 != prev_cycle_1 &&
++		    afe_priv->mtkaif_chosen_phase[0] < 0) {
++			afe_priv->mtkaif_chosen_phase[0] = phase - 1;
++			afe_priv->mtkaif_phase_cycle[0] = prev_cycle_1;
++		}
++		if (cycle_2 != prev_cycle_2 &&
++		    afe_priv->mtkaif_chosen_phase[1] < 0) {
++			afe_priv->mtkaif_chosen_phase[1] = phase - 1;
++			afe_priv->mtkaif_phase_cycle[1] = prev_cycle_2;
++		}
++		if (cycle_3 != prev_cycle_3 &&
++		    afe_priv->mtkaif_chosen_phase[2] < 0) {
++			afe_priv->mtkaif_chosen_phase[2] = phase - 1;
++			afe_priv->mtkaif_phase_cycle[2] = prev_cycle_3;
++		}
++
++		if (afe_priv->mtkaif_chosen_phase[0] >= 0 &&
++		    afe_priv->mtkaif_chosen_phase[1] >= 0 &&
++		    afe_priv->mtkaif_chosen_phase[2] >= 0)
++			break;
++	}
++
++	chosen_phase_1 = afe_priv->mtkaif_chosen_phase[0] < 0 ? 0 :
++			 afe_priv->mtkaif_chosen_phase[0];
++	chosen_phase_2 = afe_priv->mtkaif_chosen_phase[1] < 0 ? 0 :
++			 afe_priv->mtkaif_chosen_phase[1];
++	chosen_phase_3 = afe_priv->mtkaif_chosen_phase[2] < 0 ? 0 :
++			 afe_priv->mtkaif_chosen_phase[2];
++
++	mt6359_set_mtkaif_calibration_phase(cmpnt_codec,
++					    chosen_phase_1,
++					    chosen_phase_2,
++					    chosen_phase_3);
++
++	/* Disable RX FIFO and restore the codec GPIO state. */
++	regmap_update_bits(afe->regmap, AFE_AUD_PAD_TOP, 0xff, 0x38);
++	mt6359_mtkaif_calibration_disable(cmpnt_codec);
++
++	mt8192_afe_gpio_request(afe->dev, false, MT8192_DAI_ADDA, 1);
++	mt8192_afe_gpio_request(afe->dev, false, MT8192_DAI_ADDA, 0);
++	mt8192_afe_gpio_request(afe->dev, false, MT8192_DAI_ADDA_CH34, 1);
++	mt8192_afe_gpio_request(afe->dev, false, MT8192_DAI_ADDA_CH34, 0);
++	pm_runtime_put(afe->dev);
++
++	dev_info(afe->dev,
++		 "MTKAIF calibration %s, phase %d/%d/%d\n",
++		 mtkaif_calib_ok &&
++		 afe_priv->mtkaif_chosen_phase[0] >= 0 &&
++		 afe_priv->mtkaif_chosen_phase[1] >= 0 &&
++		 afe_priv->mtkaif_chosen_phase[2] >= 0 ? "done" :
++		 "incomplete",
++		 afe_priv->mtkaif_chosen_phase[0],
++		 afe_priv->mtkaif_chosen_phase[1],
++		 afe_priv->mtkaif_chosen_phase[2]);
++
++	return 0;
++}
++
++static int mt6893_mt6359_primary_init(struct snd_soc_pcm_runtime *rtd)
++{
++	struct snd_soc_component *cmpnt_afe =
++		snd_soc_rtdcom_lookup(rtd, AFE_PCM_NAME);
++	struct snd_soc_component *cmpnt_codec =
++		snd_soc_rtd_to_codec(rtd, 0)->component;
++	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt_afe);
++	struct mt8192_afe_private *afe_priv = afe->platform_priv;
++
++	mt6359_set_mtkaif_protocol(cmpnt_codec,
++				   MT6359_MTKAIF_PROTOCOL_2_CLK_P2);
++	afe_priv->mtkaif_protocol = MTKAIF_PROTOCOL_2_CLK_P2;
++
++	mt6893_mt6359_mtkaif_calibration(rtd);
++
++	return 0;
++}
++
+ static struct snd_soc_dai_link mt6893_mt6359_dai_links[] = {
+ 	/* Front end */
+ 	{
+@@ -187,7 +367,17 @@ static struct snd_soc_dai_link mt6893_mt6359_dai_links[] = {
+ 		.ops = &mtk_soundcard_common_playback_ops,
+ 		SND_SOC_DAILINK_REG(playback1),
+ 	},
+-	/* Back end: AFE I2S3 -> CS35L41 pair */
++	{
++		.name = "Capture_1",
++		.stream_name = "Capture_1",
++		.trigger = { SND_SOC_DPCM_TRIGGER_PRE,
++			     SND_SOC_DPCM_TRIGGER_PRE },
++		.dynamic = 1,
++		.capture_only = 1,
++		.ops = &mtk_soundcard_common_capture_ops,
++		SND_SOC_DAILINK_REG(capture1),
++	},
++	/* Back end: AFE I2S3 -> AW882xx pair */
+ 	{
+ 		.name = "I2S3",
+ 		.dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_CBC_CFC,
+@@ -198,6 +388,15 @@ static struct snd_soc_dai_link mt6893_mt6359_dai_links[] = {
+ 		.ignore_suspend = 1,
+ 		SND_SOC_DAILINK_REG(i2s3),
+ 	},
++	/* Back end: AFE ADDA -> MT6359 PMIC codec capture */
++	{
++		.name = "Primary Codec",
++		.no_pcm = 1,
++		.capture_only = 1,
++		.ignore_suspend = 1,
++		.init = mt6893_mt6359_primary_init,
++		SND_SOC_DAILINK_REG(primary_codec),
++	},
+ };
+ 
+ /*
+@@ -210,6 +409,27 @@ static struct snd_soc_dai_link mt6893_mt6359_dai_links[] = {
+ static const char * const mt6893_afe_matrix_switches[] = {
+ 	"I2S3_CH1 DL1_CH1",
+ 	"I2S3_CH2 DL1_CH2",
++	"UL1_CH1 ADDA_UL_CH1",
++	"UL1_CH2 ADDA_UL_CH2",
++};
++
++/*
++ * Main microphone path on the MT6359 codec: AIN0 -> left PGA/ADC ->
++ * UL1_CH1, sent on both MTKAIF MISO lanes as mono, like the vendor HAL.
++ * The DAPM controls only exist after the card is registered, so they are
++ * programmed from the same delayed work as the AFE matrix switches.
++ */
++static const struct {
++	const char *name;
++	unsigned int item;
++} mt6893_codec_mic_controls[] = {
++	{ "MISO0_MUX", 0 },	/* UL1_CH1 */
++	{ "MISO1_MUX", 0 },	/* UL1_CH1 */
++	{ "ADC_L_Mux", 2 },	/* Left Preamplifier */
++	{ "PGA_L_Mux", 1 },	/* AIN0 */
++	{ "UL_SRC_MUX", 0 },	/* AMIC */
++	{ "AIF Out Mux", 0 },	/* Normal Path */
++	{ "ADDA_UL_Mux", 0 },	/* MTKAIF */
+ };
+ 
+ /*
+@@ -249,6 +469,26 @@ static void mt6893_afe_route_work(struct work_struct *work)
+ 				"could not enable AFE route %s: %d\n",
+ 				name, ret);
+ 	}
++
++	for (i = 0; i < ARRAY_SIZE(mt6893_codec_mic_controls); i++) {
++		const char *name = mt6893_codec_mic_controls[i].name;
++
++		kctl = snd_soc_card_get_kcontrol(mt6893_afe_route_card, name);
++		if (!kctl) {
++			dev_warn(mt6893_afe_route_card->dev,
++				 "codec mic control %s not found\n", name);
++			continue;
++		}
++
++		memset(&ucontrol, 0, sizeof(ucontrol));
++		ucontrol.value.enumerated.item[0] =
++			mt6893_codec_mic_controls[i].item;
++		ret = kctl->put(kctl, &ucontrol);
++		if (ret < 0)
++			dev_err(mt6893_afe_route_card->dev,
++				"could not set codec mic control %s: %d\n",
++				name, ret);
++	}
+ }
+ 
+ static int mt6893_mt6359_late_probe(struct snd_soc_card *card)
+@@ -329,10 +569,20 @@ static int mt6893_mt6359_soc_card_probe(struct mtk_soc_card_data *soc_card_data,
+ 	return mt8192_afe_gpio_init(card->dev);
+ }
+ 
+-static const unsigned int mt6893_pcm_playback_channels[] = { 1, 2 };
+-static const unsigned int mt6893_pcm_playback_rates[] = { 44100, 48000 };
++/*
++ * The AW882xx pair only locks its PLL at 48 kHz and needs both I2S slots;
++ * 44.1 kHz (and mono) streams fail the amplifier sysst check and play
++ * silently, so let ALSA/PipeWire convert to this fixed format.
++ */
++static const unsigned int mt6893_pcm_playback_channels[] = { 2 };
++static const unsigned int mt6893_pcm_playback_rates[] = { 48000 };
++static const unsigned int mt6893_pcm_capture_channels[] = { 1, 2 };
++static const unsigned int mt6893_pcm_capture_rates[] = {
++	8000, 16000, 32000, 48000
++};
+ 
+-static const struct mtk_pcm_constraints_data mt6893_pcm_constraints[] = {
++static const struct mtk_pcm_constraints_data
++mt6893_pcm_constraints[MTK_CONSTRAINT_CAPTURE + 1] = {
+ 	[MTK_CONSTRAINT_PLAYBACK] = {
+ 		.channels = &(const struct snd_pcm_hw_constraint_list) {
+ 			.list = mt6893_pcm_playback_channels,
+@@ -343,6 +593,16 @@ static const struct mtk_pcm_constraints_data mt6893_pcm_constraints[] = {
+ 			.count = ARRAY_SIZE(mt6893_pcm_playback_rates),
+ 		},
+ 	},
++	[MTK_CONSTRAINT_CAPTURE] = {
++		.channels = &(const struct snd_pcm_hw_constraint_list) {
++			.list = mt6893_pcm_capture_channels,
++			.count = ARRAY_SIZE(mt6893_pcm_capture_channels),
++		},
++		.rates = &(const struct snd_pcm_hw_constraint_list) {
++			.list = mt6893_pcm_capture_rates,
++			.count = ARRAY_SIZE(mt6893_pcm_capture_rates),
++		},
++	},
+ };
+ 
+ static const struct mtk_soundcard_pdata mt6893_mt6359_pdata = {
