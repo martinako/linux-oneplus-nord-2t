@@ -1,0 +1,1485 @@
+Subject: media: i2c: add Sony IMX615 sensor driver
+
+Add the front IMX615 sensor driver on I2C4: 4-lane D-PHY, vendor init
+tables for 1640x1232 @30 fps (custom2) and 3280x2464 @30 fps (custom5),
+runtime PM, three supplies, test patterns and exposure/gain/flip
+controls.
+
+---
+ drivers/media/i2c/Kconfig  |   10 +
+ drivers/media/i2c/Makefile |    1 +
+ drivers/media/i2c/imx615.c | 1432 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 1443 insertions(+)
+ create mode 100644 drivers/media/i2c/imx615.c
+
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index c5cdda745..90a0c32f9 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -277,6 +277,16 @@ config VIDEO_IMX766
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called imx766.
+ 
++config VIDEO_IMX615
++	tristate "Sony IMX615 sensor support"
++	select V4L2_CCI_I2C
++	help
++	  This is a Video4Linux2 sensor driver for the Sony
++	  IMX615 camera.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called imx615.
++
+ config VIDEO_IMX412
+ 	tristate "Sony IMX412 sensor support"
+ 	depends on OF
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index 26efd3179..4f8ffa2b4 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -60,6 +60,7 @@ obj-$(CONFIG_VIDEO_IMX334) += imx334.o
+ obj-$(CONFIG_VIDEO_IMX335) += imx335.o
+ obj-$(CONFIG_VIDEO_IMX355) += imx355.o
+ obj-$(CONFIG_VIDEO_IMX766) += imx766.o
++obj-$(CONFIG_VIDEO_IMX615) += imx615.o
+ obj-$(CONFIG_VIDEO_IMX412) += imx412.o
+ obj-$(CONFIG_VIDEO_IMX415) += imx415.o
+ obj-$(CONFIG_VIDEO_IMX678) += imx678.o
+diff --git a/drivers/media/i2c/imx615.c b/drivers/media/i2c/imx615.c
+new file mode 100644
+index 000000000..25a1abc88
+--- /dev/null
++++ b/drivers/media/i2c/imx615.c
+@@ -0,0 +1,1432 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Sony IMX615 (32 MP Quad Bayer) sensor driver for the OnePlus Nord 2T.
++ *
++ * Register tables, mode timings and gain/exposure formulas follow the vendor
++ * MT6893 imx615_mipi_raw21881 driver (OnePlusOSS mt6893 branch).
++ */
++
++#include <linux/acpi.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/pm_runtime.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <linux/unaligned.h>
++
++#include <media/v4l2-cci.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-event.h>
++#include <media/v4l2-fwnode.h>
++
++#define IMX615_REG_MODE_SELECT		CCI_REG8(0x0100)
++#define IMX615_MODE_STANDBY		0x00
++#define IMX615_MODE_STREAMING		0x01
++
++/* Chip ID */
++#define IMX615_REG_CHIP_ID		CCI_REG16(0x0016)
++#define IMX615_CHIP_ID			0x0615
++
++#define IMX615_REG_LANE_SEL		CCI_REG8(0x0114)
++
++/* V_TIMING internal */
++#define IMX615_REG_FLL			CCI_REG16(0x0340)
++#define IMX615_FLL_MAX			0xffff
++#define IMX615_VBLANK_MIN		20
++
++#define IMX615_REG_LLP			CCI_REG16(0x0342)
++#define IMX615_LLP_MAX			0xffff
++
++#define IMX615_REG_X_ADD_START		CCI_REG16(0x0344)
++#define IMX615_REG_Y_ADD_START		CCI_REG16(0x0346)
++#define IMX615_REG_X_ADD_END		CCI_REG16(0x0348)
++#define IMX615_REG_Y_ADD_END		CCI_REG16(0x034a)
++#define IMX615_REG_X_OUT_SIZE		CCI_REG16(0x034c)
++#define IMX615_REG_Y_OUT_SIZE		CCI_REG16(0x034e)
++
++/* Exposure control */
++#define IMX615_REG_EXPOSURE		CCI_REG16(0x0202)
++#define IMX615_EXPOSURE_MIN		16
++#define IMX615_EXPOSURE_STEP		1
++#define IMX615_EXPOSURE_DEFAULT		0x09ce
++#define IMX615_EXPOSURE_OFFSET		48
++
++/*
++ * Analog gain control. Vendor set_gain() takes gains in 1/64x units
++ * (64 = 1x, 4096 = 64x) and writes 4096 - (1024 * 64) / gain to 0x0204.
++ * The mode tables initialize 0x0204/0x0205 to 0x0070; the control setup
++ * overwrites that with the vendor formula result.
++ */
++#define IMX615_REG_ANALOG_GAIN		CCI_REG16(0x0204)
++#define IMX615_ANA_GAIN_MIN		64
++#define IMX615_ANA_GAIN_MAX		4096
++#define IMX615_ANA_GAIN_STEP		1
++#define IMX615_ANA_GAIN_DEFAULT		64
++
++/* Digital gain control (0x020e/0x020f, 0x0100 = 1x) */
++#define IMX615_REG_DIG_GAIN_GLOBAL	CCI_REG16(0x020e)
++#define IMX615_DGTL_GAIN_MIN		256
++#define IMX615_DGTL_GAIN_MAX		4095
++#define IMX615_DGTL_GAIN_STEP		1
++#define IMX615_DGTL_GAIN_DEFAULT	256
++
++/* Test Pattern Control: 0x0600 = mode >> 4, 0x0601 = mode */
++#define IMX615_REG_TEST_PATTERN		CCI_REG16(0x0600)
++#define IMX615_TEST_PATTERN_DISABLED		0
++#define IMX615_TEST_PATTERN_SOLID_COLOR		1
++#define IMX615_TEST_PATTERN_COLOR_BARS		2
++#define IMX615_TEST_PATTERN_GRAY_COLOR_BARS	3
++#define IMX615_TEST_PATTERN_PN9			4
++
++#define IMX615_REG_BINNING_MODE		CCI_REG8(0x0900)
++#define IMX615_REG_BINNING_TYPE		CCI_REG8(0x0901)
++#define IMX615_REG_BINNING_WEIGHTING	CCI_REG8(0x0902)
++
++/* Flip Control */
++#define IMX615_REG_ORIENTATION		CCI_REG8(0x0101)
++
++#define IMX615_PIXEL_ARRAY_TOP		0
++#define IMX615_PIXEL_ARRAY_LEFT		0
++#define IMX615_PIXEL_ARRAY_WIDTH	6560
++#define IMX615_PIXEL_ARRAY_HEIGHT	4928
++
++/* Vendor mipi_pixel_rate values for custom2 (1640x1232) and custom5 (3280x2464). */
++static const s64 imx615_link_freq_menu[] = {
++	284400000,
++	267320000,
++};
++
++static const char * const imx615_test_pattern_menu[] = {
++	"Disabled",
++	"Solid Colour",
++	"Colour Bars",
++	"Grey Colour Bars",
++	"Pseudorandom Sequence (PN9)",
++};
++
++struct imx615_reg_list {
++	u32 num_of_regs;
++	const struct cci_reg_sequence *regs;
++};
++
++/* Mode : resolution and related config&values */
++struct imx615_mode {
++	/* Frame width */
++	u32 width;
++	/* Frame height */
++	u32 height;
++	struct v4l2_rect crop;
++
++	/* V-timing */
++	u32 fll_def;
++
++	/* H-timing */
++	u32 llp;
++
++	/* Sensor pixel clock */
++	u32 pclk;
++
++	/* Index into imx615_link_freq_menu[] */
++	u32 link_freq_index;
++
++	/* Default register values */
++	struct imx615_reg_list reg_list;
++};
++
++struct imx615_hwcfg {
++	unsigned long link_freq_bitmap;
++	unsigned int num_lanes;
++};
++
++struct imx615 {
++	struct device *dev;
++	struct clk *clk;
++	struct regmap *regmap;
++
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++
++	struct v4l2_ctrl_handler ctrl_handler;
++	/* V4L2 Controls */
++	struct v4l2_ctrl *link_freq;
++	struct v4l2_ctrl *pixel_rate;
++	struct v4l2_ctrl *vblank;
++	struct v4l2_ctrl *hblank;
++	struct v4l2_ctrl *exposure;
++	struct v4l2_ctrl *vflip;
++	struct v4l2_ctrl *hflip;
++	struct v4l2_ctrl *test_pattern;
++
++	struct imx615_hwcfg *hwcfg;
++
++	struct gpio_desc *reset_gpio;
++	struct regulator_bulk_data *supplies;
++	struct clk *mclk_gate;
++};
++
++static const struct regulator_bulk_data imx615_supplies[] = {
++	{ .supply = "avdd" },
++	{ .supply = "dvdd" },
++	{ .supply = "dovdd" },
++};
++
++/* IMX615 21881 init table: 239 register writes from vendor imx615_init_setting. */
++
++static const struct cci_reg_sequence imx615_global_regs[] = {
++	{ CCI_REG8(0x0100), 0x00 },
++	{ CCI_REG8(0x0136), 0x18 },
++	{ CCI_REG8(0x0137), 0x00 },
++	{ CCI_REG8(0x3c7e), 0x02 },
++	{ CCI_REG8(0x3c7f), 0x09 },
++	{ CCI_REG8(0x0111), 0x02 },
++	{ CCI_REG8(0x380c), 0x00 },
++	{ CCI_REG8(0x3c00), 0x01 },
++	{ CCI_REG8(0x3c01), 0x00 },
++	{ CCI_REG8(0x3c02), 0x00 },
++	{ CCI_REG8(0x3c03), 0x03 },
++	{ CCI_REG8(0x3c04), 0xff },
++	{ CCI_REG8(0x3c05), 0x01 },
++	{ CCI_REG8(0x3c06), 0x00 },
++	{ CCI_REG8(0x3c07), 0x00 },
++	{ CCI_REG8(0x3c08), 0x03 },
++	{ CCI_REG8(0x3c09), 0xff },
++	{ CCI_REG8(0x3c0a), 0x00 },
++	{ CCI_REG8(0x3c0b), 0x00 },
++	{ CCI_REG8(0x3c0c), 0x10 },
++	{ CCI_REG8(0x3c0d), 0x10 },
++	{ CCI_REG8(0x3c0e), 0x10 },
++	{ CCI_REG8(0x3c0f), 0x10 },
++	{ CCI_REG8(0x3c10), 0x10 },
++	{ CCI_REG8(0x3c11), 0x20 },
++	{ CCI_REG8(0x3c15), 0x00 },
++	{ CCI_REG8(0x3c16), 0x00 },
++	{ CCI_REG8(0x3c17), 0x00 },
++	{ CCI_REG8(0x3c18), 0x00 },
++	{ CCI_REG8(0x3c19), 0x01 },
++	{ CCI_REG8(0x3c1a), 0x00 },
++	{ CCI_REG8(0x3c1b), 0x01 },
++	{ CCI_REG8(0x3c1c), 0x00 },
++	{ CCI_REG8(0x3c1d), 0x01 },
++	{ CCI_REG8(0x3c1e), 0x00 },
++	{ CCI_REG8(0x3c1f), 0x00 },
++	{ CCI_REG8(0x3f89), 0x01 },
++	{ CCI_REG8(0x3f8f), 0x01 },
++	{ CCI_REG8(0x53b9), 0x01 },
++	{ CCI_REG8(0x62c4), 0x04 },
++	{ CCI_REG8(0x658f), 0x07 },
++	{ CCI_REG8(0x6590), 0x05 },
++	{ CCI_REG8(0x6591), 0x07 },
++	{ CCI_REG8(0x6592), 0x05 },
++	{ CCI_REG8(0x6593), 0x07 },
++	{ CCI_REG8(0x6594), 0x05 },
++	{ CCI_REG8(0x6595), 0x07 },
++	{ CCI_REG8(0x6596), 0x05 },
++	{ CCI_REG8(0x6597), 0x05 },
++	{ CCI_REG8(0x6598), 0x05 },
++	{ CCI_REG8(0x6599), 0x05 },
++	{ CCI_REG8(0x659a), 0x05 },
++	{ CCI_REG8(0x659b), 0x05 },
++	{ CCI_REG8(0x659c), 0x05 },
++	{ CCI_REG8(0x659d), 0x05 },
++	{ CCI_REG8(0x659e), 0x07 },
++	{ CCI_REG8(0x659f), 0x05 },
++	{ CCI_REG8(0x65a0), 0x07 },
++	{ CCI_REG8(0x65a1), 0x05 },
++	{ CCI_REG8(0x65a2), 0x07 },
++	{ CCI_REG8(0x65a3), 0x05 },
++	{ CCI_REG8(0x65a4), 0x07 },
++	{ CCI_REG8(0x65a5), 0x05 },
++	{ CCI_REG8(0x65a6), 0x05 },
++	{ CCI_REG8(0x65a7), 0x05 },
++	{ CCI_REG8(0x65a8), 0x05 },
++	{ CCI_REG8(0x65a9), 0x05 },
++	{ CCI_REG8(0x65aa), 0x05 },
++	{ CCI_REG8(0x65ab), 0x05 },
++	{ CCI_REG8(0x65ac), 0x05 },
++	{ CCI_REG8(0x65ad), 0x07 },
++	{ CCI_REG8(0x65ae), 0x07 },
++	{ CCI_REG8(0x65af), 0x07 },
++	{ CCI_REG8(0x65b0), 0x05 },
++	{ CCI_REG8(0x65b1), 0x05 },
++	{ CCI_REG8(0x65b2), 0x05 },
++	{ CCI_REG8(0x65b3), 0x05 },
++	{ CCI_REG8(0x65b4), 0x07 },
++	{ CCI_REG8(0x65b5), 0x07 },
++	{ CCI_REG8(0x65b6), 0x07 },
++	{ CCI_REG8(0x65b7), 0x07 },
++	{ CCI_REG8(0x65b8), 0x05 },
++	{ CCI_REG8(0x65b9), 0x05 },
++	{ CCI_REG8(0x65ba), 0x05 },
++	{ CCI_REG8(0x65bb), 0x05 },
++	{ CCI_REG8(0x65bc), 0x05 },
++	{ CCI_REG8(0x65bd), 0x05 },
++	{ CCI_REG8(0x65be), 0x05 },
++	{ CCI_REG8(0x65bf), 0x05 },
++	{ CCI_REG8(0x65c0), 0x05 },
++	{ CCI_REG8(0x65c1), 0x05 },
++	{ CCI_REG8(0x65c2), 0x05 },
++	{ CCI_REG8(0x65c3), 0x05 },
++	{ CCI_REG8(0x65c4), 0x05 },
++	{ CCI_REG8(0x65c5), 0x05 },
++	{ CCI_REG8(0x6e1c), 0x00 },
++	{ CCI_REG8(0x6e1d), 0x00 },
++	{ CCI_REG8(0x6e25), 0x00 },
++	{ CCI_REG8(0x6e38), 0x03 },
++	{ CCI_REG8(0x895c), 0x01 },
++	{ CCI_REG8(0x895d), 0x00 },
++	{ CCI_REG8(0x8966), 0x00 },
++	{ CCI_REG8(0x8967), 0x4e },
++	{ CCI_REG8(0x896a), 0x00 },
++	{ CCI_REG8(0x896b), 0x24 },
++	{ CCI_REG8(0x896f), 0x34 },
++	{ CCI_REG8(0x8976), 0x00 },
++	{ CCI_REG8(0x8977), 0x00 },
++	{ CCI_REG8(0x9004), 0x15 },
++	{ CCI_REG8(0x9200), 0xb7 },
++	{ CCI_REG8(0x9201), 0x34 },
++	{ CCI_REG8(0x9202), 0xb7 },
++	{ CCI_REG8(0x9203), 0x36 },
++	{ CCI_REG8(0x9204), 0xb7 },
++	{ CCI_REG8(0x9205), 0x37 },
++	{ CCI_REG8(0x9206), 0xb7 },
++	{ CCI_REG8(0x9207), 0x38 },
++	{ CCI_REG8(0x9208), 0xb7 },
++	{ CCI_REG8(0x9209), 0x39 },
++	{ CCI_REG8(0x920a), 0xb7 },
++	{ CCI_REG8(0x920b), 0x3a },
++	{ CCI_REG8(0x920c), 0xb7 },
++	{ CCI_REG8(0x920d), 0x3c },
++	{ CCI_REG8(0x920e), 0xb7 },
++	{ CCI_REG8(0x920f), 0x3d },
++	{ CCI_REG8(0x9210), 0xb7 },
++	{ CCI_REG8(0x9211), 0x3e },
++	{ CCI_REG8(0x9212), 0xb7 },
++	{ CCI_REG8(0x9213), 0x3f },
++	{ CCI_REG8(0x9214), 0xf6 },
++	{ CCI_REG8(0x9215), 0x13 },
++	{ CCI_REG8(0x9216), 0xf6 },
++	{ CCI_REG8(0x9217), 0x34 },
++	{ CCI_REG8(0x9218), 0xf4 },
++	{ CCI_REG8(0x9219), 0xa7 },
++	{ CCI_REG8(0x921a), 0xf4 },
++	{ CCI_REG8(0x921b), 0xaa },
++	{ CCI_REG8(0x921c), 0xf4 },
++	{ CCI_REG8(0x921d), 0xad },
++	{ CCI_REG8(0x921e), 0xf4 },
++	{ CCI_REG8(0x921f), 0xb0 },
++	{ CCI_REG8(0x9220), 0xf4 },
++	{ CCI_REG8(0x9221), 0xb3 },
++	{ CCI_REG8(0x9222), 0x85 },
++	{ CCI_REG8(0x9223), 0x77 },
++	{ CCI_REG8(0x9224), 0xc4 },
++	{ CCI_REG8(0x9225), 0x4b },
++	{ CCI_REG8(0x9226), 0xc4 },
++	{ CCI_REG8(0x9227), 0x4c },
++	{ CCI_REG8(0x9228), 0xc4 },
++	{ CCI_REG8(0x9229), 0x4d },
++	{ CCI_REG8(0x922a), 0xf5 },
++	{ CCI_REG8(0x922b), 0x5e },
++	{ CCI_REG8(0x922c), 0xf5 },
++	{ CCI_REG8(0x922d), 0x5f },
++	{ CCI_REG8(0x922e), 0xf5 },
++	{ CCI_REG8(0x922f), 0x64 },
++	{ CCI_REG8(0x9230), 0xf5 },
++	{ CCI_REG8(0x9231), 0x65 },
++	{ CCI_REG8(0x9232), 0xf5 },
++	{ CCI_REG8(0x9233), 0x6a },
++	{ CCI_REG8(0x9234), 0xf5 },
++	{ CCI_REG8(0x9235), 0x6b },
++	{ CCI_REG8(0x9236), 0xf5 },
++	{ CCI_REG8(0x9237), 0x70 },
++	{ CCI_REG8(0x9238), 0xf5 },
++	{ CCI_REG8(0x9239), 0x71 },
++	{ CCI_REG8(0x923a), 0xf5 },
++	{ CCI_REG8(0x923b), 0x76 },
++	{ CCI_REG8(0x923c), 0xf5 },
++	{ CCI_REG8(0x923d), 0x77 },
++	{ CCI_REG8(0x9810), 0x14 },
++	{ CCI_REG8(0x9814), 0x14 },
++	{ CCI_REG8(0xc020), 0x00 },
++	{ CCI_REG8(0xc026), 0x00 },
++	{ CCI_REG8(0xc027), 0x00 },
++	{ CCI_REG8(0xc448), 0x01 },
++	{ CCI_REG8(0xc44f), 0x01 },
++	{ CCI_REG8(0xc450), 0x00 },
++	{ CCI_REG8(0xc451), 0x00 },
++	{ CCI_REG8(0xc452), 0x01 },
++	{ CCI_REG8(0xc455), 0x00 },
++	{ CCI_REG8(0xe206), 0x35 },
++	{ CCI_REG8(0xe226), 0x33 },
++	{ CCI_REG8(0xe266), 0x34 },
++	{ CCI_REG8(0xe2a6), 0x31 },
++	{ CCI_REG8(0xe2c6), 0x37 },
++	{ CCI_REG8(0xe2e6), 0x32 },
++	{ CCI_REG8(0x88d6), 0x60 },
++	{ CCI_REG8(0x9852), 0x00 },
++	{ CCI_REG8(0xa569), 0x06 },
++	{ CCI_REG8(0xa56a), 0x13 },
++	{ CCI_REG8(0xa56b), 0x13 },
++	{ CCI_REG8(0xa56c), 0x01 },
++	{ CCI_REG8(0xa678), 0x00 },
++	{ CCI_REG8(0xa679), 0x20 },
++	{ CCI_REG8(0xa812), 0x00 },
++	{ CCI_REG8(0xa813), 0x3f },
++	{ CCI_REG8(0xa814), 0x3f },
++	{ CCI_REG8(0xa830), 0x68 },
++	{ CCI_REG8(0xa831), 0x56 },
++	{ CCI_REG8(0xa832), 0x2b },
++	{ CCI_REG8(0xa833), 0x55 },
++	{ CCI_REG8(0xa834), 0x55 },
++	{ CCI_REG8(0xa835), 0x16 },
++	{ CCI_REG8(0xa837), 0x51 },
++	{ CCI_REG8(0xa838), 0x34 },
++	{ CCI_REG8(0xa854), 0x4f },
++	{ CCI_REG8(0xa855), 0x48 },
++	{ CCI_REG8(0xa856), 0x45 },
++	{ CCI_REG8(0xa857), 0x02 },
++	{ CCI_REG8(0xa85a), 0x23 },
++	{ CCI_REG8(0xa85b), 0x16 },
++	{ CCI_REG8(0xa85c), 0x12 },
++	{ CCI_REG8(0xa85d), 0x02 },
++	{ CCI_REG8(0xaa55), 0x00 },
++	{ CCI_REG8(0xaa56), 0x01 },
++	{ CCI_REG8(0xaa57), 0x30 },
++	{ CCI_REG8(0xaa58), 0x01 },
++	{ CCI_REG8(0xaa59), 0x30 },
++	{ CCI_REG8(0xac72), 0x01 },
++	{ CCI_REG8(0xac73), 0x26 },
++	{ CCI_REG8(0xac74), 0x01 },
++	{ CCI_REG8(0xac75), 0x26 },
++	{ CCI_REG8(0xac76), 0x00 },
++	{ CCI_REG8(0xac77), 0xc4 },
++	{ CCI_REG8(0xae09), 0xff },
++	{ CCI_REG8(0xae0a), 0xff },
++	{ CCI_REG8(0xae12), 0x58 },
++	{ CCI_REG8(0xae13), 0x58 },
++	{ CCI_REG8(0xae15), 0x10 },
++	{ CCI_REG8(0xae16), 0x10 },
++	{ CCI_REG8(0xaf05), 0x48 },
++	{ CCI_REG8(0xb069), 0x02 },
++	{ CCI_REG8(0xea4b), 0x00 },
++	{ CCI_REG8(0xea4c), 0x00 },
++	{ CCI_REG8(0xea4d), 0x00 },
++	{ CCI_REG8(0xea4e), 0x00 },
++	{ CCI_REG8(0xbcf1), 0x00 },
++};
++
++/* custom2 1640x1232 30 fps: 72 register writes from vendor imx615_custom2_setting. */
++
++static const struct cci_reg_sequence mode_1640x1232_regs[] = {
++	{ CCI_REG8(0x0112), 0x0a },
++	{ CCI_REG8(0x0113), 0x0a },
++	{ CCI_REG8(0x0114), 0x03 },
++	{ CCI_REG8(0x0342), 0x08 },
++	{ CCI_REG8(0x0343), 0xc8 },
++	{ CCI_REG8(0x0340), 0x10 },
++	{ CCI_REG8(0x0341), 0x78 },
++	{ CCI_REG8(0x0344), 0x00 },
++	{ CCI_REG8(0x0345), 0x00 },
++	{ CCI_REG8(0x0346), 0x00 },
++	{ CCI_REG8(0x0347), 0x00 },
++	{ CCI_REG8(0x0348), 0x19 },
++	{ CCI_REG8(0x0349), 0x9f },
++	{ CCI_REG8(0x034a), 0x13 },
++	{ CCI_REG8(0x034b), 0x3f },
++	{ CCI_REG8(0x0900), 0x01 },
++	{ CCI_REG8(0x0901), 0x44 },
++	{ CCI_REG8(0x0902), 0x08 },
++	{ CCI_REG8(0x3246), 0x89 },
++	{ CCI_REG8(0x3247), 0x89 },
++	{ CCI_REG8(0x0401), 0x00 },
++	{ CCI_REG8(0x0404), 0x00 },
++	{ CCI_REG8(0x0405), 0x10 },
++	{ CCI_REG8(0x0408), 0x00 },
++	{ CCI_REG8(0x0409), 0x00 },
++	{ CCI_REG8(0x040a), 0x00 },
++	{ CCI_REG8(0x040b), 0x00 },
++	{ CCI_REG8(0x040c), 0x06 },
++	{ CCI_REG8(0x040d), 0x68 },
++	{ CCI_REG8(0x040e), 0x04 },
++	{ CCI_REG8(0x040f), 0xd0 },
++	{ CCI_REG8(0x034c), 0x06 },
++	{ CCI_REG8(0x034d), 0x68 },
++	{ CCI_REG8(0x034e), 0x04 },
++	{ CCI_REG8(0x034f), 0xd0 },
++	{ CCI_REG8(0x0301), 0x05 },
++	{ CCI_REG8(0x0303), 0x04 },
++	{ CCI_REG8(0x0305), 0x04 },
++	{ CCI_REG8(0x0306), 0x00 },
++	{ CCI_REG8(0x0307), 0xed },
++	{ CCI_REG8(0x030b), 0x02 },
++	{ CCI_REG8(0x030d), 0x04 },
++	{ CCI_REG8(0x030e), 0x00 },
++	{ CCI_REG8(0x030f), 0xed },
++	{ CCI_REG8(0x0310), 0x01 },
++	{ CCI_REG8(0x3620), 0x00 },
++	{ CCI_REG8(0x3621), 0x00 },
++	{ CCI_REG8(0x3c12), 0x3e },
++	{ CCI_REG8(0x3c13), 0x3a },
++	{ CCI_REG8(0x3c14), 0x22 },
++	{ CCI_REG8(0x3f0c), 0x00 },
++	{ CCI_REG8(0x3f14), 0x00 },
++	{ CCI_REG8(0x3f80), 0x00 },
++	{ CCI_REG8(0x3f81), 0x00 },
++	{ CCI_REG8(0x3f8c), 0x00 },
++	{ CCI_REG8(0x3f8d), 0x00 },
++	{ CCI_REG8(0x3ffc), 0x00 },
++	{ CCI_REG8(0x3ffd), 0x55 },
++	{ CCI_REG8(0x3ffe), 0x00 },
++	{ CCI_REG8(0x3fff), 0x78 },
++	{ CCI_REG8(0x0202), 0x10 },
++	{ CCI_REG8(0x0203), 0x48 },
++	{ CCI_REG8(0x0204), 0x00 },
++	{ CCI_REG8(0x0205), 0x70 },
++	{ CCI_REG8(0x020e), 0x01 },
++	{ CCI_REG8(0x020f), 0x00 },
++	{ CCI_REG8(0x0210), 0x01 },
++	{ CCI_REG8(0x0211), 0x00 },
++	{ CCI_REG8(0x0212), 0x01 },
++	{ CCI_REG8(0x0213), 0x00 },
++	{ CCI_REG8(0x0214), 0x01 },
++	{ CCI_REG8(0x0215), 0x00 },
++};
++
++/* custom5 3280x2464 30 fps: 93 register writes from vendor imx615_custom5_setting. */
++
++static const struct cci_reg_sequence mode_3280x2464_regs[] = {
++	{ CCI_REG8(0x0112), 0x0a },
++	{ CCI_REG8(0x0113), 0x0a },
++	{ CCI_REG8(0x0114), 0x03 },
++	{ CCI_REG8(0x0342), 0x0e },
++	{ CCI_REG8(0x0343), 0xb8 },
++	{ CCI_REG8(0x0340), 0x09 },
++	{ CCI_REG8(0x0341), 0xfe },
++	{ CCI_REG8(0x0344), 0x00 },
++	{ CCI_REG8(0x0345), 0x00 },
++	{ CCI_REG8(0x0346), 0x00 },
++	{ CCI_REG8(0x0347), 0x00 },
++	{ CCI_REG8(0x0348), 0x19 },
++	{ CCI_REG8(0x0349), 0x9f },
++	{ CCI_REG8(0x034a), 0x13 },
++	{ CCI_REG8(0x034b), 0x3f },
++	{ CCI_REG8(0x0900), 0x01 },
++	{ CCI_REG8(0x0901), 0x22 },
++	{ CCI_REG8(0x0902), 0x08 },
++	{ CCI_REG8(0x3246), 0x81 },
++	{ CCI_REG8(0x3247), 0x81 },
++	{ CCI_REG8(0x0401), 0x00 },
++	{ CCI_REG8(0x0404), 0x00 },
++	{ CCI_REG8(0x0405), 0x10 },
++	{ CCI_REG8(0x0408), 0x00 },
++	{ CCI_REG8(0x0409), 0x00 },
++	{ CCI_REG8(0x040a), 0x00 },
++	{ CCI_REG8(0x040b), 0x00 },
++	{ CCI_REG8(0x040c), 0x0c },
++	{ CCI_REG8(0x040d), 0xd0 },
++	{ CCI_REG8(0x040e), 0x09 },
++	{ CCI_REG8(0x040f), 0xa0 },
++	{ CCI_REG8(0x034c), 0x0c },
++	{ CCI_REG8(0x034d), 0xd0 },
++	{ CCI_REG8(0x034e), 0x09 },
++	{ CCI_REG8(0x034f), 0xa0 },
++	{ CCI_REG8(0x0301), 0x05 },
++	{ CCI_REG8(0x0303), 0x04 },
++	{ CCI_REG8(0x0305), 0x04 },
++	{ CCI_REG8(0x0306), 0x00 },
++	{ CCI_REG8(0x0307), 0xf1 },
++	{ CCI_REG8(0x030b), 0x02 },
++	{ CCI_REG8(0x030d), 0x0d },
++	{ CCI_REG8(0x030e), 0x02 },
++	{ CCI_REG8(0x030f), 0xd4 },
++	{ CCI_REG8(0x0310), 0x01 },
++	{ CCI_REG8(0x3620), 0x00 },
++	{ CCI_REG8(0x3621), 0x00 },
++	{ CCI_REG8(0x3c12), 0x56 },
++	{ CCI_REG8(0x3c13), 0x52 },
++	{ CCI_REG8(0x3c14), 0x3e },
++	{ CCI_REG8(0x3f0c), 0x00 },
++	{ CCI_REG8(0x3f14), 0x01 },
++	{ CCI_REG8(0x3f80), 0x00 },
++	{ CCI_REG8(0x3f81), 0xa0 },
++	{ CCI_REG8(0x3f8c), 0x00 },
++	{ CCI_REG8(0x3f8d), 0x00 },
++	{ CCI_REG8(0x3ffc), 0x00 },
++	{ CCI_REG8(0x3ffd), 0x1e },
++	{ CCI_REG8(0x3ffe), 0x00 },
++	{ CCI_REG8(0x3fff), 0xdc },
++	{ CCI_REG8(0x0202), 0x09 },
++	{ CCI_REG8(0x0203), 0xce },
++	{ CCI_REG8(0x0204), 0x00 },
++	{ CCI_REG8(0x0205), 0x70 },
++	{ CCI_REG8(0x020e), 0x01 },
++	{ CCI_REG8(0x020f), 0x00 },
++	{ CCI_REG8(0x0210), 0x01 },
++	{ CCI_REG8(0x0211), 0x00 },
++	{ CCI_REG8(0x0212), 0x01 },
++	{ CCI_REG8(0x0213), 0x00 },
++	{ CCI_REG8(0x0214), 0x01 },
++	{ CCI_REG8(0x0215), 0x00 },
++	{ CCI_REG8(0x0808), 0x02 },
++	{ CCI_REG8(0x080a), 0x00 },
++	{ CCI_REG8(0x080b), 0x6f },
++	{ CCI_REG8(0x080c), 0x00 },
++	{ CCI_REG8(0x080d), 0x2f },
++	{ CCI_REG8(0x080e), 0x00 },
++	{ CCI_REG8(0x080f), 0x57 },
++	{ CCI_REG8(0x0810), 0x00 },
++	{ CCI_REG8(0x0811), 0x2f },
++	{ CCI_REG8(0x0812), 0x00 },
++	{ CCI_REG8(0x0813), 0x2f },
++	{ CCI_REG8(0x0814), 0x00 },
++	{ CCI_REG8(0x0815), 0x2f },
++	{ CCI_REG8(0x0816), 0x00 },
++	{ CCI_REG8(0x0817), 0xbf },
++	{ CCI_REG8(0x0818), 0x00 },
++	{ CCI_REG8(0x0819), 0x27 },
++	{ CCI_REG8(0x0824), 0x00 },
++	{ CCI_REG8(0x0825), 0x4f },
++	{ CCI_REG8(0x0826), 0x00 },
++	{ CCI_REG8(0x0827), 0x0f },
++};
++
++/* Mode configs */
++static const struct imx615_mode supported_modes[] = {
++	{
++		.width = 1640,
++		.height = 1232,
++		.crop = {
++			.width = 6560,
++			.height = 4928,
++			.left = 0,
++			.top = 0,
++		},
++		/* custom2: 4x4 binned, 30 fps at pclk 284.4 MHz, llp 2248. */
++		.fll_def = 4216,
++		.llp = 2248,
++		.pclk = 284400000,
++		.reg_list = {
++			.num_of_regs = ARRAY_SIZE(mode_1640x1232_regs),
++			.regs = mode_1640x1232_regs,
++		},
++		.link_freq_index = 0,
++	},
++	{
++		.width = 3280,
++		.height = 2464,
++		.crop = {
++			.width = 6560,
++			.height = 4928,
++			.left = 0,
++			.top = 0,
++		},
++		/* custom5: 2x2 binned, 30 fps at pclk 289.2 MHz, llp 3768. */
++		.fll_def = 2558,
++		.llp = 3768,
++		.pclk = 289200000,
++		.reg_list = {
++			.num_of_regs = ARRAY_SIZE(mode_3280x2464_regs),
++			.regs = mode_3280x2464_regs,
++		},
++		.link_freq_index = 1,
++	},
++};
++
++static inline struct imx615 *to_imx615(struct v4l2_subdev *_sd)
++{
++	return container_of(_sd, struct imx615, sd);
++}
++
++/* Get bayer order based on flip setting. */
++static u32 imx615_get_format_code(struct imx615 *imx615)
++{
++	/*
++	 * Only one bayer order is supported.
++	 * It depends on the flip settings.
++	 */
++	u32 code;
++	static const u32 codes[2][2] = {
++		{ MEDIA_BUS_FMT_SRGGB10_1X10, MEDIA_BUS_FMT_SGRBG10_1X10, },
++		{ MEDIA_BUS_FMT_SGBRG10_1X10, MEDIA_BUS_FMT_SBGGR10_1X10, },
++	};
++
++	code = codes[imx615->vflip->val][imx615->hflip->val];
++
++	return code;
++}
++
++static int imx615_set_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct imx615 *imx615 = container_of(ctrl->handler,
++					     struct imx615, ctrl_handler);
++	const struct v4l2_mbus_framefmt *format = NULL;
++	struct v4l2_subdev_state *state;
++	s64 max;
++	int ret;
++
++	state = v4l2_subdev_get_locked_active_state(&imx615->sd);
++	format = v4l2_subdev_state_get_format(state, 0);
++
++	/* Propagate change of current control to all related controls */
++	switch (ctrl->id) {
++	case V4L2_CID_VBLANK:
++		/* Update max exposure while meeting expected vblanking */
++		max = format->height + ctrl->val - IMX615_EXPOSURE_OFFSET;
++		__v4l2_ctrl_modify_range(imx615->exposure,
++					 imx615->exposure->minimum,
++					 max, imx615->exposure->step, max);
++		break;
++	}
++
++	/*
++	 * Applying V4L2 control value only happens
++	 * when power is up for streaming
++	 */
++	if (!pm_runtime_get_if_in_use(imx615->dev))
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_ANALOGUE_GAIN:
++		/* Vendor gain formula: 4096 - (1024 * 64) / gain, gain 64..4096. */
++		ret = cci_write(imx615->regmap, IMX615_REG_ANALOG_GAIN,
++				4096 - (1024 * 64) / ctrl->val, NULL);
++		break;
++	case V4L2_CID_DIGITAL_GAIN:
++		ret = cci_write(imx615->regmap, IMX615_REG_DIG_GAIN_GLOBAL,
++				ctrl->val, NULL);
++		break;
++	case V4L2_CID_EXPOSURE:
++		ret = cci_write(imx615->regmap, IMX615_REG_EXPOSURE,
++				ctrl->val, NULL);
++		break;
++	case V4L2_CID_VBLANK:
++		/* Update FLL that meets expected vertical blanking */
++		ret = cci_write(imx615->regmap, IMX615_REG_FLL,
++				format->height + ctrl->val, NULL);
++		break;
++	case V4L2_CID_TEST_PATTERN:
++		ret = cci_write(imx615->regmap, IMX615_REG_TEST_PATTERN,
++				ctrl->val, NULL);
++		break;
++	case V4L2_CID_HFLIP:
++	case V4L2_CID_VFLIP:
++		ret = cci_write(imx615->regmap, IMX615_REG_ORIENTATION,
++				imx615->hflip->val | imx615->vflip->val << 1,
++				NULL);
++		break;
++	case V4L2_CID_LINK_FREQ:
++	case V4L2_CID_PIXEL_RATE:
++		/* Mode-dependent read-only controls; no register write needed. */
++		ret = 0;
++		break;
++	default:
++		ret = -EINVAL;
++		dev_info(imx615->dev, "ctrl(id:0x%x,val:0x%x) is not handled",
++			 ctrl->id, ctrl->val);
++		break;
++	}
++
++	pm_runtime_put(imx615->dev);
++
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops imx615_ctrl_ops = {
++	.s_ctrl = imx615_set_ctrl,
++};
++
++static int imx615_enum_mbus_code(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *sd_state,
++				 struct v4l2_subdev_mbus_code_enum *code)
++{
++	struct imx615 *imx615 = to_imx615(sd);
++
++	if (code->index > 0)
++		return -EINVAL;
++
++	code->code = imx615_get_format_code(imx615);
++
++	return 0;
++}
++
++static int imx615_enum_frame_size(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *sd_state,
++				  struct v4l2_subdev_frame_size_enum *fse)
++{
++	struct imx615 *imx615 = to_imx615(sd);
++
++	if (fse->index >= ARRAY_SIZE(supported_modes))
++		return -EINVAL;
++
++	if (fse->code != imx615_get_format_code(imx615)) {
++		return -EINVAL;
++	}
++
++	fse->min_width = supported_modes[fse->index].width;
++	fse->max_width = fse->min_width;
++	fse->min_height = supported_modes[fse->index].height;
++	fse->max_height = fse->min_height;
++
++	return 0;
++}
++
++static void imx615_update_pad_format(struct imx615 *imx615,
++				     const struct imx615_mode *mode,
++				     struct v4l2_subdev_format *fmt)
++{
++	fmt->format.width = mode->width;
++	fmt->format.height = mode->height;
++	fmt->format.code = imx615_get_format_code(imx615);
++	fmt->format.field = V4L2_FIELD_NONE;
++	fmt->format.colorspace = V4L2_COLORSPACE_RAW;
++	fmt->format.ycbcr_enc = V4L2_YCBCR_ENC_601;
++	fmt->format.quantization = V4L2_QUANTIZATION_FULL_RANGE;
++	fmt->format.xfer_func = V4L2_XFER_FUNC_NONE;
++}
++
++static int
++imx615_set_pad_format(struct v4l2_subdev *sd,
++		      struct v4l2_subdev_state *sd_state,
++		      struct v4l2_subdev_format *fmt)
++{
++	struct imx615 *imx615 = to_imx615(sd);
++	const struct imx615_mode *mode;
++	struct v4l2_mbus_framefmt *framefmt;
++	struct v4l2_rect *crop;
++	s64 h_blank;
++
++	/*
++	 * Only one bayer order is supported.
++	 * It depends on the flip settings.
++	 */
++	fmt->format.code = imx615_get_format_code(imx615);
++
++	mode = v4l2_find_nearest_size(supported_modes,
++				      ARRAY_SIZE(supported_modes),
++				      width, height,
++				      fmt->format.width, fmt->format.height);
++	imx615_update_pad_format(imx615, mode, fmt);
++	framefmt = v4l2_subdev_state_get_format(sd_state, 0);
++
++	*framefmt = fmt->format;
++
++	crop = v4l2_subdev_state_get_crop(sd_state, 0);
++	crop->width = mode->crop.width;
++	crop->height = mode->crop.height;
++	crop->left = mode->crop.left;
++	crop->top = mode->crop.top;
++
++	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
++		/* Update limits and set FPS to default */
++		__v4l2_ctrl_modify_range(imx615->vblank, IMX615_VBLANK_MIN,
++					 IMX615_FLL_MAX - mode->height, 1,
++					 mode->fll_def - mode->height);
++		__v4l2_ctrl_s_ctrl(imx615->vblank, mode->fll_def - mode->height);
++
++		h_blank = mode->llp - mode->width;
++
++		/*
++		 * Currently hblank is not changeable.
++		 * So FPS control is done only by vblank.
++		 */
++		__v4l2_ctrl_modify_range(imx615->hblank, h_blank,
++					 h_blank, 1, h_blank);
++		__v4l2_ctrl_s_ctrl(imx615->link_freq, mode->link_freq_index);
++		__v4l2_ctrl_modify_range(imx615->pixel_rate, mode->pclk,
++					 mode->pclk, 1, mode->pclk);
++	}
++
++	return 0;
++}
++
++static int imx615_get_selection(struct v4l2_subdev *sd,
++				struct v4l2_subdev_state *sd_state,
++				struct v4l2_subdev_selection *sel)
++{
++	switch (sel->target) {
++	case V4L2_SEL_TGT_CROP:
++		sel->r = *v4l2_subdev_state_get_crop(sd_state, 0);
++		return 0;
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++	case V4L2_SEL_TGT_NATIVE_SIZE:
++		sel->r.top = IMX615_PIXEL_ARRAY_TOP;
++		sel->r.left = IMX615_PIXEL_ARRAY_LEFT;
++		sel->r.width = IMX615_PIXEL_ARRAY_WIDTH;
++		sel->r.height = IMX615_PIXEL_ARRAY_HEIGHT;
++
++		return 0;
++	}
++
++	return -EINVAL;
++}
++
++static int imx615_entity_init_state(struct v4l2_subdev *subdev,
++				    struct v4l2_subdev_state *sd_state)
++{
++	struct v4l2_subdev_format fmt = { };
++
++	fmt.which = sd_state ? V4L2_SUBDEV_FORMAT_TRY : V4L2_SUBDEV_FORMAT_ACTIVE;
++	fmt.format.code = MEDIA_BUS_FMT_SRGGB10_1X10;
++	fmt.format.width = supported_modes[0].width;
++	fmt.format.height = supported_modes[0].height;
++
++	imx615_set_pad_format(subdev, sd_state, &fmt);
++
++	return 0;
++}
++
++/* Start streaming */
++static int imx615_start_streaming(struct imx615 *imx615)
++{
++	const struct v4l2_mbus_framefmt *fmt;
++	struct v4l2_subdev_state *state;
++	const struct imx615_mode *mode;
++	struct v4l2_rect *crop;
++	u8 binning_mode;
++	int ret = 0;
++
++	/* Global Setting */
++	cci_multi_reg_write(imx615->regmap, imx615_global_regs,
++			    ARRAY_SIZE(imx615_global_regs), &ret);
++
++	/* Apply values of current mode */
++	state = v4l2_subdev_get_locked_active_state(&imx615->sd);
++	fmt = v4l2_subdev_state_get_format(state, 0);
++	crop = v4l2_subdev_state_get_crop(state, 0);
++	mode = v4l2_find_nearest_size(supported_modes,
++				      ARRAY_SIZE(supported_modes),
++				      width, height, fmt->width, fmt->height);
++	cci_multi_reg_write(imx615->regmap, mode->reg_list.regs,
++			    mode->reg_list.num_of_regs, &ret);
++
++	/* Set readout crop and size registers  */
++	cci_write(imx615->regmap, IMX615_REG_X_ADD_START, crop->left,
++		  &ret);
++	cci_write(imx615->regmap, IMX615_REG_Y_ADD_START, crop->top, &ret);
++	cci_write(imx615->regmap, IMX615_REG_X_ADD_END,
++		  crop->width + crop->left - 1, &ret);
++	cci_write(imx615->regmap, IMX615_REG_Y_ADD_END,
++		  crop->height + crop->top - 1, &ret);
++	cci_write(imx615->regmap, IMX615_REG_X_OUT_SIZE, fmt->width, &ret);
++	cci_write(imx615->regmap, IMX615_REG_Y_OUT_SIZE, fmt->height, &ret);
++
++	binning_mode = ((crop->width / fmt->width) << 4) |
++			(crop->height / fmt->height);
++	cci_write(imx615->regmap, IMX615_REG_BINNING_MODE,
++		  binning_mode == 0x11 ? 0x00 : 0x01, &ret);
++	cci_write(imx615->regmap, IMX615_REG_BINNING_TYPE, binning_mode, &ret);
++
++	/* Set MIPI configuration (4-lane D-PHY). */
++	cci_write(imx615->regmap, IMX615_REG_LANE_SEL,
++		  imx615->hwcfg->num_lanes - 1, &ret);
++
++	/* set line length */
++	cci_write(imx615->regmap, IMX615_REG_LLP,
++		  imx615->hblank->val + fmt->width, &ret);
++
++	/* Apply customized values from user */
++	if (!ret)
++		ret = __v4l2_ctrl_handler_setup(imx615->sd.ctrl_handler);
++
++	cci_write(imx615->regmap, IMX615_REG_MODE_SELECT, IMX615_MODE_STREAMING,
++		  &ret);
++
++	return ret;
++}
++
++/* Stop streaming */
++static int imx615_stop_streaming(struct imx615 *imx615)
++{
++	return cci_write(imx615->regmap, IMX615_REG_MODE_SELECT,
++			 IMX615_MODE_STANDBY, NULL);
++}
++
++static int imx615_set_stream(struct v4l2_subdev *sd, int enable)
++{
++	struct imx615 *imx615 = to_imx615(sd);
++	struct v4l2_subdev_state *state;
++	int ret = 0;
++
++	state = v4l2_subdev_lock_and_get_active_state(sd);
++
++	if (enable) {
++		ret = pm_runtime_resume_and_get(imx615->dev);
++		if (ret < 0)
++			goto err_unlock;
++
++		/*
++		 * Apply default & customized values
++		 * and then start streaming.
++		 */
++		ret = imx615_start_streaming(imx615);
++		if (ret)
++			goto err_rpm_put;
++	} else {
++		imx615_stop_streaming(imx615);
++		pm_runtime_put_autosuspend(imx615->dev);
++	}
++
++	/* vflip and hflip cannot change during streaming */
++	__v4l2_ctrl_grab(imx615->vflip, enable);
++	__v4l2_ctrl_grab(imx615->hflip, enable);
++
++	v4l2_subdev_unlock_state(state);
++
++	return ret;
++
++err_rpm_put:
++	pm_runtime_put_autosuspend(imx615->dev);
++err_unlock:
++	v4l2_subdev_unlock_state(state);
++
++	return ret;
++}
++
++/* Verify chip ID */
++static int imx615_identify_module(struct imx615 *imx615)
++{
++	int ret;
++	u64 val;
++
++	ret = cci_read(imx615->regmap, IMX615_REG_CHIP_ID, &val, NULL);
++	if (ret)
++		return ret;
++
++	if (val != IMX615_CHIP_ID) {
++		dev_err(imx615->dev, "chip id mismatch: %x!=%llx",
++			IMX615_CHIP_ID, val);
++		return -EIO;
++	}
++	return 0;
++}
++
++static const struct v4l2_subdev_core_ops imx615_subdev_core_ops = {
++	.subscribe_event = v4l2_ctrl_subdev_subscribe_event,
++	.unsubscribe_event = v4l2_event_subdev_unsubscribe,
++};
++
++static const struct v4l2_subdev_video_ops imx615_video_ops = {
++	.s_stream = imx615_set_stream,
++};
++
++static const struct v4l2_subdev_pad_ops imx615_pad_ops = {
++	.enum_mbus_code = imx615_enum_mbus_code,
++	.get_fmt = v4l2_subdev_get_fmt,
++	.set_fmt = imx615_set_pad_format,
++	.enum_frame_size = imx615_enum_frame_size,
++	.get_selection = imx615_get_selection,
++};
++
++static const struct v4l2_subdev_ops imx615_subdev_ops = {
++	.core = &imx615_subdev_core_ops,
++	.video = &imx615_video_ops,
++	.pad = &imx615_pad_ops,
++};
++
++static const struct media_entity_operations imx615_subdev_entity_ops = {
++	.link_validate = v4l2_subdev_link_validate,
++};
++
++static const struct v4l2_subdev_internal_ops imx615_internal_ops = {
++	.init_state = imx615_entity_init_state,
++};
++
++static int imx615_power_off(struct device *dev)
++{
++	struct i2c_client *client = container_of(dev, struct i2c_client, dev);
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct imx615 *imx615 = to_imx615(sd);
++
++	gpiod_set_value_cansleep(imx615->reset_gpio, 1);
++
++	clk_disable_unprepare(imx615->clk);
++	clk_disable_unprepare(imx615->mclk_gate);
++	regulator_bulk_disable(ARRAY_SIZE(imx615_supplies), imx615->supplies);
++
++	return 0;
++}
++
++static int imx615_power_on(struct device *dev)
++{
++	struct i2c_client *client = container_of(dev, struct i2c_client, dev);
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct imx615 *imx615 = to_imx615(sd);
++	int ret;
++
++	/* Vendor order: rails -> MCLK -> reset release. */
++	ret = regulator_bulk_enable(ARRAY_SIZE(imx615_supplies),
++				    imx615->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to enable regulators");
++
++	usleep_range(10000, 11000);
++
++	/*
++	 * The CAMSYS CAMTG gate is in series with the topckgen CAMTG mux;
++	 * without it the sensor sees no MCLK at the pad and NACKs on I2C.
++	 */
++	ret = clk_prepare_enable(imx615->mclk_gate);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to enable MCLK gate");
++		goto error_disable_regulators;
++	}
++
++	ret = clk_prepare_enable(imx615->clk);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to enable clocks");
++		goto error_disable_mclk_gate;
++	}
++
++	usleep_range(6000, 7000);
++	gpiod_set_value_cansleep(imx615->reset_gpio, 0);
++	usleep_range(5000, 6000);
++
++	return 0;
++
++error_disable_mclk_gate:
++	clk_disable_unprepare(imx615->mclk_gate);
++error_disable_regulators:
++	regulator_bulk_disable(ARRAY_SIZE(imx615_supplies), imx615->supplies);
++	return ret;
++}
++
++static DEFINE_RUNTIME_DEV_PM_OPS(imx615_pm_ops, imx615_power_off,
++				 imx615_power_on, NULL);
++
++/* Initialize control handlers */
++static int imx615_init_controls(struct imx615 *imx615)
++{
++	struct v4l2_fwnode_device_properties props;
++	struct v4l2_ctrl_handler *ctrl_hdlr;
++	const struct imx615_mode *mode = &supported_modes[0];
++	s64 exposure_max;
++	s64 vblank_def;
++	s64 hblank;
++	u64 pixel_rate;
++	int ret;
++
++	ctrl_hdlr = &imx615->ctrl_handler;
++	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 12);
++	if (ret)
++		return ret;
++
++	imx615->link_freq = v4l2_ctrl_new_int_menu(ctrl_hdlr, &imx615_ctrl_ops,
++						   V4L2_CID_LINK_FREQ,
++						   ARRAY_SIZE(imx615_link_freq_menu) - 1,
++						   mode->link_freq_index,
++						   imx615_link_freq_menu);
++	if (imx615->link_freq)
++		imx615->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	pixel_rate = mode->pclk;
++
++	imx615->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, &imx615_ctrl_ops,
++					       V4L2_CID_PIXEL_RATE,
++					       pixel_rate, pixel_rate, 1,
++					       pixel_rate);
++
++	/* Initialize vblank/hblank/exposure parameters based on current mode */
++	vblank_def = mode->fll_def - mode->height;
++	imx615->vblank = v4l2_ctrl_new_std(ctrl_hdlr, &imx615_ctrl_ops,
++					   V4L2_CID_VBLANK, IMX615_VBLANK_MIN,
++					   IMX615_FLL_MAX - mode->height,
++					   1, vblank_def);
++
++	hblank = mode->llp - mode->width;
++	imx615->hblank = v4l2_ctrl_new_std(ctrl_hdlr, NULL, V4L2_CID_HBLANK,
++					   hblank, hblank, 1, hblank);
++	if (imx615->hblank)
++		imx615->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	/* fll >= exposure time + adjust parameter (vendor margin is 48) */
++	exposure_max = mode->fll_def - IMX615_EXPOSURE_OFFSET;
++	imx615->exposure = v4l2_ctrl_new_std(ctrl_hdlr, &imx615_ctrl_ops,
++					     V4L2_CID_EXPOSURE,
++					     IMX615_EXPOSURE_MIN, exposure_max,
++					     IMX615_EXPOSURE_STEP,
++					     IMX615_EXPOSURE_DEFAULT);
++
++	imx615->hflip = v4l2_ctrl_new_std(ctrl_hdlr, &imx615_ctrl_ops,
++					  V4L2_CID_HFLIP, 0, 1, 1, 0);
++	if (imx615->hflip)
++		imx615->hflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
++	imx615->vflip = v4l2_ctrl_new_std(ctrl_hdlr, &imx615_ctrl_ops,
++					  V4L2_CID_VFLIP, 0, 1, 1, 0);
++	if (imx615->vflip)
++		imx615->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
++
++	v4l2_ctrl_new_std(ctrl_hdlr, &imx615_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
++			  IMX615_ANA_GAIN_MIN, IMX615_ANA_GAIN_MAX,
++			  IMX615_ANA_GAIN_STEP, IMX615_ANA_GAIN_DEFAULT);
++
++	/* Digital gain */
++	v4l2_ctrl_new_std(ctrl_hdlr, &imx615_ctrl_ops, V4L2_CID_DIGITAL_GAIN,
++			  IMX615_DGTL_GAIN_MIN, IMX615_DGTL_GAIN_MAX,
++			  IMX615_DGTL_GAIN_STEP, IMX615_DGTL_GAIN_DEFAULT);
++
++	imx615->test_pattern =
++		v4l2_ctrl_new_std_menu_items(ctrl_hdlr, &imx615_ctrl_ops,
++					     V4L2_CID_TEST_PATTERN,
++					     ARRAY_SIZE(imx615_test_pattern_menu) - 1,
++					     0, 0, imx615_test_pattern_menu);
++
++	if (ctrl_hdlr->error) {
++		ret = ctrl_hdlr->error;
++		dev_err(imx615->dev, "control init failed: %d", ret);
++		goto error;
++	}
++
++	ret = v4l2_fwnode_device_parse(imx615->dev, &props);
++	if (ret)
++		goto error;
++
++	ret = v4l2_ctrl_new_fwnode_properties(ctrl_hdlr, &imx615_ctrl_ops,
++					      &props);
++	if (ret)
++		goto error;
++
++	imx615->sd.ctrl_handler = ctrl_hdlr;
++
++	return 0;
++
++error:
++	v4l2_ctrl_handler_free(ctrl_hdlr);
++
++	return ret;
++}
++
++static struct imx615_hwcfg *imx615_get_hwcfg(struct imx615 *imx615)
++{
++	struct device *dev = imx615->dev;
++	struct imx615_hwcfg *cfg;
++	struct v4l2_fwnode_endpoint bus_cfg = {
++		.bus_type = V4L2_MBUS_CSI2_DPHY
++	};
++	struct fwnode_handle *ep;
++	struct fwnode_handle *fwnode = dev_fwnode(dev);
++	int ret;
++
++	if (!fwnode)
++		return NULL;
++
++	ep = fwnode_graph_get_next_endpoint(fwnode, NULL);
++	if (!ep)
++		return NULL;
++
++	ret = v4l2_fwnode_endpoint_alloc_parse(ep, &bus_cfg);
++	if (ret)
++		goto out_err;
++
++	cfg = devm_kzalloc(dev, sizeof(*cfg), GFP_KERNEL);
++	if (!cfg)
++		goto out_err;
++
++	if (bus_cfg.bus.mipi_csi2.num_data_lanes != 4)
++		goto out_err;
++
++	cfg->num_lanes = bus_cfg.bus.mipi_csi2.num_data_lanes;
++	ret = v4l2_link_freq_to_bitmap(dev, bus_cfg.link_frequencies,
++				       bus_cfg.nr_of_link_frequencies,
++				       imx615_link_freq_menu,
++				       ARRAY_SIZE(imx615_link_freq_menu),
++				       &cfg->link_freq_bitmap);
++	if (ret)
++		goto out_err;
++
++	v4l2_fwnode_endpoint_free(&bus_cfg);
++	fwnode_handle_put(ep);
++	return cfg;
++
++out_err:
++	v4l2_fwnode_endpoint_free(&bus_cfg);
++	fwnode_handle_put(ep);
++	return NULL;
++}
++
++static int imx615_probe(struct i2c_client *client)
++{
++	struct imx615 *imx615;
++	unsigned long freq;
++	int ret;
++
++	imx615 = devm_kzalloc(&client->dev, sizeof(*imx615), GFP_KERNEL);
++	if (!imx615)
++		return -ENOMEM;
++
++	imx615->dev = &client->dev;
++
++	imx615->regmap = devm_cci_regmap_init_i2c(client, 16);
++	if (IS_ERR(imx615->regmap))
++		return dev_err_probe(imx615->dev, PTR_ERR(imx615->regmap),
++				     "Unable to initialize I2C\n");
++
++	imx615->clk = devm_v4l2_sensor_clk_get(imx615->dev, NULL);
++	if (IS_ERR(imx615->clk))
++		return dev_err_probe(imx615->dev, PTR_ERR(imx615->clk),
++				     "failed to get clock\n");
++
++	freq = clk_get_rate(imx615->clk);
++	if (freq != 24000000)
++		return dev_err_probe(imx615->dev, -EINVAL,
++				     "unsupported external clock %lu (need 24 MHz)\n",
++				     freq);
++
++	imx615->mclk_gate = devm_clk_get_optional(imx615->dev, "mclk-gate");
++	if (IS_ERR(imx615->mclk_gate))
++		return dev_err_probe(imx615->dev, PTR_ERR(imx615->mclk_gate),
++				     "failed to get MCLK gate clock\n");
++
++	ret = devm_regulator_bulk_get_const(imx615->dev,
++					    ARRAY_SIZE(imx615_supplies),
++					    imx615_supplies,
++					    &imx615->supplies);
++	if (ret) {
++		dev_err_probe(imx615->dev, ret, "could not get regulators");
++		return ret;
++	}
++
++	imx615->reset_gpio = devm_gpiod_get_optional(imx615->dev, "reset",
++						     GPIOD_OUT_HIGH);
++	if (IS_ERR(imx615->reset_gpio)) {
++		ret = dev_err_probe(imx615->dev, PTR_ERR(imx615->reset_gpio),
++				    "failed to get gpios");
++		return ret;
++	}
++
++	/* Initialize subdev */
++	v4l2_i2c_subdev_init(&imx615->sd, client, &imx615_subdev_ops);
++
++	imx615->hwcfg = imx615_get_hwcfg(imx615);
++	if (!imx615->hwcfg) {
++		dev_err(imx615->dev, "failed to get hwcfg");
++		return -ENODEV;
++	}
++
++	ret = imx615_power_on(imx615->dev);
++	if (ret)
++		return ret;
++
++	/* Check module identity */
++	ret = imx615_identify_module(imx615);
++	if (ret) {
++		dev_err(imx615->dev, "failed to find sensor: %d", ret);
++		goto error_power_off;
++	}
++
++	ret = imx615_init_controls(imx615);
++	if (ret) {
++		dev_err(imx615->dev, "failed to init controls: %d", ret);
++		goto error_power_off;
++	}
++
++	/* Initialize subdev */
++	imx615->sd.internal_ops = &imx615_internal_ops;
++	imx615->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE |
++		V4L2_SUBDEV_FL_HAS_EVENTS;
++	imx615->sd.entity.ops = &imx615_subdev_entity_ops;
++	imx615->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++
++	/* Initialize source pad */
++	imx615->pad.flags = MEDIA_PAD_FL_SOURCE;
++	ret = media_entity_pads_init(&imx615->sd.entity, 1, &imx615->pad);
++	if (ret) {
++		dev_err(imx615->dev, "failed to init entity pads: %d", ret);
++		goto error_handler_free;
++	}
++
++	imx615->sd.state_lock = imx615->ctrl_handler.lock;
++	ret = v4l2_subdev_init_finalize(&imx615->sd);
++	if (ret < 0) {
++		dev_err_probe(imx615->dev, ret, "subdev init error\n");
++		goto error_media_entity_free;
++	}
++
++	/*
++	 * Device is already turned on by i2c-core with ACPI domain PM.
++	 * Enable runtime PM and turn off the device.
++	 */
++	pm_runtime_set_active(imx615->dev);
++	pm_runtime_enable(imx615->dev);
++	pm_runtime_set_autosuspend_delay(imx615->dev, 1000);
++	pm_runtime_use_autosuspend(imx615->dev);
++
++	ret = v4l2_async_register_subdev_sensor(&imx615->sd);
++	if (ret < 0)
++		goto error_subdev_cleanup_runtime_pm;
++
++	pm_runtime_idle(imx615->dev);
++
++	return 0;
++
++error_subdev_cleanup_runtime_pm:
++	pm_runtime_disable(imx615->dev);
++	pm_runtime_set_suspended(imx615->dev);
++	pm_runtime_dont_use_autosuspend(imx615->dev);
++	v4l2_subdev_cleanup(&imx615->sd);
++error_media_entity_free:
++	media_entity_cleanup(&imx615->sd.entity);
++
++error_handler_free:
++	v4l2_ctrl_handler_free(imx615->sd.ctrl_handler);
++
++error_power_off:
++	imx615_power_off(imx615->dev);
++
++	return ret;
++}
++
++static void imx615_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct imx615 *imx615 = to_imx615(sd);
++
++	v4l2_async_unregister_subdev(sd);
++	v4l2_subdev_cleanup(sd);
++	media_entity_cleanup(&sd->entity);
++	v4l2_ctrl_handler_free(sd->ctrl_handler);
++
++	pm_runtime_disable(imx615->dev);
++
++	if (!pm_runtime_status_suspended(imx615->dev)) {
++		imx615_power_off(imx615->dev);
++		pm_runtime_set_suspended(imx615->dev);
++	}
++
++	pm_runtime_dont_use_autosuspend(imx615->dev);
++}
++
++static const struct acpi_device_id imx615_acpi_ids[] __maybe_unused = {
++	{ "SONY615A" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(acpi, imx615_acpi_ids);
++
++static const struct of_device_id imx615_match_table[] = {
++	{ .compatible = "sony,imx615", },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, imx615_match_table);
++
++static struct i2c_driver imx615_i2c_driver = {
++	.driver = {
++		.name = "imx615",
++		.acpi_match_table = ACPI_PTR(imx615_acpi_ids),
++		.of_match_table = imx615_match_table,
++		.pm = &imx615_pm_ops,
++	},
++	.probe = imx615_probe,
++	.remove = imx615_remove,
++};
++module_i2c_driver(imx615_i2c_driver);
++
++MODULE_AUTHOR("Qiu, Tianshu <tian.shu.qiu@intel.com>");
++MODULE_AUTHOR("Rapolu, Chiranjeevi");
++MODULE_AUTHOR("Bingbu Cao <bingbu.cao@intel.com>");
++MODULE_AUTHOR("Yang, Hyungwoo");
++MODULE_DESCRIPTION("Sony IMX615 sensor driver");
++MODULE_LICENSE("GPL v2");

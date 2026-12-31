@@ -58,7 +58,7 @@ R=$(cat "$O/include/config/kernel.release"); D=$P/modules/$R
 rm -rf "$P"; mkdir -p "$D/gpu" "$P/firmware"
 
 say "CPU speed and vibration modules"
-for m in nord2t_cpu nord2t_haptic; do
+for m in nord2t_cpu nord2t_haptic nord2t_fan53870; do
 	d=$WORK/modules/$m; mkdir -p "$d"
 	cp "$K/modules/$m.c" "$d/"; echo "obj-m := $m.o" > "$d/Makefile"
 	"${M[@]}" -s M="$d" modules
@@ -75,6 +75,19 @@ cmp -s "$WORK/System.map" "$O/System.map" || die "the second pass changed the ke
 G=$O/drivers/gpu/drm
 cp "$G"/{drm,drm_panel_orientation_quirks,drm_shmem_helper,drm_kms_helper}.ko "$G/panfrost/panfrost.ko" \
 	"$G/scheduler/gpu-sched.ko" "$G"/sysfb/{drm_sysfb_helper,simpledrm}.ko "$D/gpu/"
+
+say "Camera modules"
+cp "$O/drivers/media/i2c/imx355.ko" \
+	"$O/drivers/media/i2c/imx766.ko" \
+	"$O/drivers/media/i2c/imx615.ko" \
+	"$O/drivers/media/i2c/ak7375.ko" \
+	"$O/drivers/media/platform/mediatek/isp/mtk-seninf.ko" \
+	"$O/drivers/media/platform/mediatek/isp/mtk-camsv.ko" \
+	"$O/drivers/media/common/videobuf2/videobuf2-common.ko" \
+	"$O/drivers/media/common/videobuf2/videobuf2-memops.ko" \
+	"$O/drivers/media/common/videobuf2/videobuf2-v4l2.ko" \
+	"$O/drivers/media/common/videobuf2/videobuf2-dma-contig.ko" \
+	"$O/drivers/media/v4l2-core/v4l2-cci.ko" "$D/"
 
 say "Package for the phone ($R)"
 for f in "$F"/*; do [ "${f##*/}" = boot.img ] || cp "$f" "$P/firmware/"; done
