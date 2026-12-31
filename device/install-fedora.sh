@@ -70,6 +70,7 @@ CH dconf update
 [ ! -e $F/etc/selinux/config ] || sed -i 's/^SELINUX=.*/SELINUX=disabled/' $F/etc/selinux/config
 # The same user, password and /home as in Debian
 CH getent passwd "$U" >/dev/null || CH useradd -M -u 1000 -G wheel -s /bin/bash "$U"
+CH usermod -aG video "$U"
 getent shadow "$U" | cut -d: -f1,2 | CH chpasswd -e
 cp -a /etc/ssh/ssh_host_* $F/etc/ssh/; chown root:root $F/etc/ssh/ssh_host_*; chmod 600 $F/etc/ssh/ssh_host_*_key
 # With a key installed, passwords are no longer needed over the network

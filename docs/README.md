@@ -16,6 +16,7 @@ One page per component: how it works now, the problems found and their solutions
 | [battery-charging.md](battery-charging.md) | Fuel gauge, charger, consumption |
 | [suspend.md](suspend.md) | Suspend and the power button |
 | [vibration.md](vibration.md) | Haptic motor |
+| [flashlight.md](flashlight.md) | MT6360 flash LEDs (torch, strobe, V4L2 flash) |
 | [desktop.md](desktop.md) | GNOME on a 6.4" touchscreen |
 | [firmware.md](firmware.md) | Files from the manufacturer that you must extract yourself |
 | [development.md](development.md) | Repository layout, kernel patches, debugging |

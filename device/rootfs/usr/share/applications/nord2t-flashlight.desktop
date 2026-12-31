@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Flashlight
+Name[ca]=Llanterna
+Comment=Toggle the rear flashlight
+Comment[ca]=Encén o apaga la llanterna del darrere
+Exec=nord2t-flashlight toggle
+Icon=flashlight-symbolic
+Categories=Utility;

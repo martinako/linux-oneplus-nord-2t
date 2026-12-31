@@ -1,0 +1,166 @@
+Subject: leds: mt6360: add MT6360 flashlight support for the Nord 2T
+
+Expose the two MT6360 FLED channels as LED class flash devices. Stock
+21881 uses both channels (torch default 37.5 mA, strobe 750/800 mA);
+keep torch capped at 150 mA per channel and strobe at the vendor
+defaults. The channels can be driven independently for bring-up.
+
+leds-mt6360 registers each flash LED with v4l2_flash_init(), which puts
+the subdev on the V4L2 async list to be bound by a camera pipeline. With
+no notifier matching the MT6360 LED children, no /dev/v4l-subdev node is
+created and the V4L2 flash controls are unreachable.
+
+Detach the flash subdevs from the async list and register them on a
+per-controller v4l2_device, then create their subdev nodes. The LED class
+devices remain available; as before, opening a V4L2 flash subdev disables
+the LED sysfs controls for that channel until it is closed.
+
+ .../boot/dts/mediatek/mt6893-op6893-21881-boot.dts | 36 ++++++++++++++
+ drivers/leds/flash/leds-mt6360.c                   | 55 ++++++++++++++++++++++
+ 2 files changed, 91 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+index 9fd3de32b..0343dde78 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6893-op6893-21881-boot.dts
+@@ -13,6 +13,7 @@
+  */
+ #include "mt6893-op6893-boot.dts"
+ #include <dt-bindings/clock/op6893-audio-clk.h>
++#include <dt-bindings/leds/common.h>
+ 
+ / {
+ 	model = "OnePlus Nord 2T";
+@@ -486,3 +487,38 @@ &cpu6 {
+ &cpu7 {
+ 	cpu-idle-states = <&cpuoff_b &clusteroff_b>;
+ };
++
++/*
++ * MT6360 flash LED controller. Stock 21881 (mediatek/v1/mt6360.dtsi) has
++ * both FLED channels populated with 37.5 mA torch defaults and 750/800 mA
++ * strobe currents; the vendor driver drives the channels together. Keep the
++ * torch ceiling below the PMIC's 400 mA per-channel limit and let both
++ * channels be tested independently from the LED class.
++ */
++&mt6360 {
++	led-controller {
++		compatible = "mediatek,mt6360-led";
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		led@4 {
++			reg = <4>;
++			function = LED_FUNCTION_FLASH;
++			color = <LED_COLOR_ID_WHITE>;
++			function-enumerator = <1>;
++			led-max-microamp = <150000>;
++			flash-max-microamp = <750000>;
++			flash-max-timeout-us = <1024000>;
++		};
++
++		led@5 {
++			reg = <5>;
++			function = LED_FUNCTION_FLASH;
++			color = <LED_COLOR_ID_WHITE>;
++			function-enumerator = <2>;
++			led-max-microamp = <150000>;
++			flash-max-microamp = <800000>;
++			flash-max-timeout-us = <1024000>;
++		};
++	};
++};
+diff --git a/drivers/leds/flash/leds-mt6360.c b/drivers/leds/flash/leds-mt6360.c
+index 462a902f5..8a181a07e 100644
+--- a/drivers/leds/flash/leds-mt6360.c
++++ b/drivers/leds/flash/leds-mt6360.c
+@@ -12,6 +12,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/property.h>
+ #include <linux/regmap.h>
++#include <media/v4l2-device.h>
+ #include <media/v4l2-flash-led-class.h>
+ 
+ enum {
+@@ -91,6 +92,9 @@ struct mt6360_priv {
+ 	unsigned int fled_torch_used;
+ 	unsigned int leds_active;
+ 	unsigned int leds_count;
++#if IS_ENABLED(CONFIG_V4L2_FLASH_LED_CLASS)
++	struct v4l2_device v4l2_dev;
++#endif
+ 	struct mt6360_led leds[] __counted_by(leds_count);
+ };
+ 
+@@ -781,6 +785,48 @@ static void mt6360_v4l2_flash_release(struct mt6360_priv *priv)
+ 	}
+ }
+ 
++#if IS_ENABLED(CONFIG_V4L2_FLASH_LED_CLASS)
++/*
++ * leds-mt6360 registers its flash subdevs with the V4L2 async framework,
++ * expecting a camera pipeline to bind them. There is no such binding here, so
++ * detach them from the async list and expose them as standalone subdev nodes on
++ * a per-controller V4L2 device.
++ */
++static int mt6360_v4l2_register(struct mt6360_priv *priv,
++				struct platform_device *pdev)
++{
++	int i, ret;
++
++	ret = v4l2_device_register(&pdev->dev, &priv->v4l2_dev);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < priv->leds_count; i++) {
++		struct v4l2_flash *vf = priv->leds[i].v4l2_flash;
++		struct v4l2_subdev *sd;
++
++		if (!vf)
++			continue;
++
++		sd = &vf->sd;
++		v4l2_async_unregister_subdev(sd);
++		ret = v4l2_device_register_subdev(&priv->v4l2_dev, sd);
++		if (ret)
++			goto err_unregister;
++	}
++
++	ret = v4l2_device_register_subdev_nodes(&priv->v4l2_dev);
++	if (ret)
++		goto err_unregister;
++
++	return 0;
++
++err_unregister:
++	v4l2_device_unregister(&priv->v4l2_dev);
++	return ret;
++}
++#endif
++
+ static int mt6360_led_probe(struct platform_device *pdev)
+ {
+ 	struct mt6360_priv *priv;
+@@ -859,6 +905,12 @@ static int mt6360_led_probe(struct platform_device *pdev)
+ 		i++;
+ 	}
+ 
++#if IS_ENABLED(CONFIG_V4L2_FLASH_LED_CLASS)
++	ret = mt6360_v4l2_register(priv, pdev);
++	if (ret)
++		goto out_flash_release;
++#endif
++
+ 	platform_set_drvdata(pdev, priv);
+ 	return 0;
+ 
+@@ -871,6 +923,9 @@ static void mt6360_led_remove(struct platform_device *pdev)
+ {
+ 	struct mt6360_priv *priv = platform_get_drvdata(pdev);
+ 
++#if IS_ENABLED(CONFIG_V4L2_FLASH_LED_CLASS)
++	v4l2_device_unregister(&priv->v4l2_dev);
++#endif
+ 	mt6360_v4l2_flash_release(priv);
+ }
+ 
