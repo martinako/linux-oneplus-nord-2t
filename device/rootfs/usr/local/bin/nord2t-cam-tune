@@ -1,0 +1,173 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""Live camera tuning helper for the Nord 2T CPU/GPU software ISP."""
+import os
+import sys
+from pathlib import Path
+
+SYSTEM_CONFIG = Path("/etc/nord2t/camera-tune.conf")
+USER_CONFIG = Path.home() / ".config" / "nord2t" / "camera-tune.conf"
+RUNTIME_DIR = Path("/run/nord2t")
+RUNTIME_CONFIG = RUNTIME_DIR / "camera-tune.conf"
+
+# key: (kind, min, max, count)
+KEYS = {
+    "gamma": ("float", 0.1, 10.0, 1),
+    "contrast": ("float", 0.0, 2.0, 1),
+    "saturation": ("float", 0.0, 2.0, 1),
+    "ccm_strength": ("float", 0.0, 1.0, 1),
+    "ccm": ("float", -8.0, 8.0, 9),
+    "blacklevel": ("float", 0.0, 255.0, 1),
+    "denoise_threshold": ("float", 0.0, 255.0, 1),
+    "denoise_strength": ("float", 0.0, 1.0, 1),
+    "awb_r_scale": ("float", 0.25, 4.0, 1),
+    "awb_b_scale": ("float", 0.25, 4.0, 1),
+    # Auto-exposure max exposure time in microseconds (0 disables the cap).
+    "ae_max_exposure_us": ("float", 0.0, 1000000.0, 1),
+    # Auto-exposure histogram target (MSV, upstream 2.5).
+    "ae_target_msv": ("float", 1.0, 4.5, 1),
+    # Nord 2T GPU ISP library (libnord2t-isp.so)
+    "isp_enable": ("float", 0.0, 1.0, 1),
+    "isp_denoise_luma": ("float", 0.0, 1.0, 1),
+    "isp_denoise_chroma": ("float", 0.0, 1.0, 1),
+    "isp_denoise_range": ("float", 2.0, 128.0, 1),
+    "isp_sharpen": ("float", 0.0, 1.5, 1),
+    "isp_sharpen_threshold": ("float", 0.0, 64.0, 1),
+    "isp_tone": ("float", 0.0, 1.0, 1),
+    "isp_lens_shading": ("float", 0.0, 1.0, 1),
+    "isp_gain_adaptive": ("float", 0.0, 1.0, 1),
+}
+
+
+def die(msg):
+    print(f"nord2t-cam-tune: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def seed_user_config():
+    USER_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    if SYSTEM_CONFIG.exists():
+        USER_CONFIG.write_text(SYSTEM_CONFIG.read_text())
+    else:
+        USER_CONFIG.write_text("# Nord 2T camera tuning overrides\n")
+    return USER_CONFIG
+
+
+def parse_config(path):
+    values = []
+    seen = set()
+    try:
+        lines = path.read_text().splitlines()
+    except OSError as e:
+        die(f"cannot read {path}: {e}")
+
+    for lineno, raw in enumerate(lines, 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if "=" not in line:
+            die(f"{path}:{lineno}: expected key=value")
+        key, val = (s.strip() for s in line.split("=", 1))
+        if key not in KEYS:
+            die(f"{path}:{lineno}: unknown key '{key}'")
+        _kind, lo, hi, count = KEYS[key]
+        parts = [s for s in val.replace(",", " ").split() if s]
+        if len(parts) != count:
+            die(f"{path}:{lineno}: '{key}' expects {count} value(s)")
+        nums = []
+        for part in parts:
+            try:
+                num = float(part)
+            except ValueError:
+                die(f"{path}:{lineno}: '{key}' value '{part}' is not a number")
+            if not (lo <= num <= hi):
+                die(f"{path}:{lineno}: '{key}' value {part} outside {lo}..{hi}")
+            nums.append(num)
+        values.append((key, nums))
+        seen.add(key)
+    return values, seen
+
+
+def write_runtime(values):
+    if not RUNTIME_DIR.is_dir():
+        die(f"runtime directory {RUNTIME_DIR} is missing; run systemd-tmpfiles --create")
+    lines = []
+    for key, nums in values:
+        lines.append(f"{key}=" + " ".join(f"{v:.6g}" for v in nums))
+    text = "\n".join(lines) + ("\n" if lines else "")
+    tmp = RUNTIME_DIR / f".camera-tune.conf.{os.getpid()}"
+    try:
+        tmp.write_text(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, RUNTIME_CONFIG)
+    except OSError as e:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        die(f"cannot write {RUNTIME_CONFIG}: {e}")
+
+
+def resolve_config(arg):
+    if arg:
+        return Path(arg)
+    if USER_CONFIG.exists():
+        return USER_CONFIG
+    return seed_user_config()
+
+
+def cmd_update(arg):
+    path = resolve_config(arg)
+    values, _ = parse_config(path)
+    write_runtime(values)
+    if values:
+        keys = ", ".join(k for k, _ in values)
+        print(f"Applied {len(values)} override(s) from {path}: {keys}")
+    else:
+        print(f"Applied empty tuning from {path} (using sensor defaults)")
+    return 0
+
+
+def cmd_show(arg):
+    path = resolve_config(arg)
+    values, _ = parse_config(path)
+    print(f"config:  {path}")
+    print(f"runtime: {RUNTIME_CONFIG} ({'present' if RUNTIME_CONFIG.exists() else 'absent'})")
+    if values:
+        for key, nums in values:
+            print(f"  {key} = " + " ".join(f"{v:.6g}" for v in nums))
+    else:
+        print("  (no active overrides)")
+    return 0
+
+
+def cmd_reset(_arg):
+    try:
+        RUNTIME_CONFIG.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        die(f"cannot remove {RUNTIME_CONFIG}: {e}")
+    print("Cleared live camera tuning overrides (sensor defaults restored)")
+    return 0
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print("usage: nord2t-cam-tune update [config]")
+        print("       nord2t-cam-tune show [config]")
+        print("       nord2t-cam-tune reset")
+        return 0
+    cmd = sys.argv[1]
+    arg = sys.argv[2] if len(sys.argv) > 2 else None
+    if cmd == "update":
+        return cmd_update(arg)
+    if cmd == "show":
+        return cmd_show(arg)
+    if cmd == "reset":
+        return cmd_reset(arg)
+    die(f"unknown command '{cmd}'")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: CC0-1.0
+# IMX615 front-camera tuning for libcamera's simple pipeline on the MT6893
+# CAMSV 10-bit path.
+#
+# CAMSV out_mode=2 writes 16-bit little-endian samples with the 10-bit sensor
+# value left-aligned by 4 bits (bits 13:4), so the IMX615 10-bit black pedestal
+# 64 maps to 16/255 in both CPU and GPU debayer paths. Tuning blackLevel is in
+# 16-bit units, hence 4096 (16 << 8).
+#
+# The color matrices are a provisional reuse of the upstream IMX355 CCMs
+# (Raspberry Pi libcamera tuning) until IMX615-specific matrices are calibrated
+# under a lit scene; for live tuning of CCM strength/saturation see
+# /etc/nord2t/camera-tune.conf and `nord2t-cam-tune update`.
+%YAML 1.1
+---
+version: 1
+algorithms:
+  - BlackLevel:
+      blackLevel: 4096
+  - Awb:
+  - Ccm:
+      ccms:
+        - ct: 2920
+          ccm: [ 1.70452, -0.28006, -0.42446,
+                -0.66546,  2.27544, -0.60998,
+                -0.16166, -0.89357,  2.05524 ]
+        - ct: 3630
+          ccm: [ 1.82077, -0.47914, -0.34163,
+                -0.58711,  2.13712, -0.55002,
+                -0.12653, -0.74572,  1.87226 ]
+        - ct: 4550
+          ccm: [ 1.80579, -0.47998, -0.32582,
+                -0.52116,  2.23331, -0.71427,
+                -0.11717, -0.64942,  1.76659 ]
+        - ct: 5580
+          ccm: [ 1.84933, -0.52533, -0.32401,
+                -0.45888,  2.07922, -0.62033,
+                -0.12065, -0.56643,  1.68708 ]
+  - Adjust:
+  - Agc:

@@ -1,0 +1,1456 @@
+Subject: libcamera: add MT6893 pipeline, RAW10, low-light and tuning support
+
+Add the MT6893 camera pipeline and CPU ISP support needed by the Nord 2T:
+
+- Convert MT6893 CAMSV RAW10 output (out_mode=1 MediaTek LSB-first packing,
+  or out_mode=2 16-bit left-aligned by 4) into 8-bit (10-bit >> 2) rows
+  for CPU debayer/stats, avoiding RAW8 wrap/clipping on bright highlights,
+  plus light edge-preserving denoise.
+- Run the simple pipeline sensor at 30 fps with a larger VBLANK so AE can
+  use ~2x longer exposure before raising analogue gain, reducing dim-scene
+  noise.
+- Reload live tuning overrides from /run/nord2t/camera-tune.conf while
+  streaming (gamma/contrast/saturation/CCM/black level/denoise/AWB gain
+  scales) for fast on-phone tuning. Also read live AE controls:
+  ae_max_exposure_us caps sensor exposure time and moves the excess into
+  analogue gain, preserving brightness while reducing motion blur;
+  ae_target_msv sets the exposure histogram target (default 2.5, upstream
+  value). Both AE keys are live-reloadable and disabled/defaulted when
+  absent.
+- Select the subdev internal route from the camera sensor's sink pad to
+  the capture source pad before format negotiation and streaming, so
+  multiple sensors sharing the MT6893 SENINF output can be selected from
+  libcamera (the simple pipeline only followed the default route).
+- Cancel requests already handed to SoftISP or waiting for IPA metadata
+  when stopping the simple pipeline, and disconnect the V4L2 bufferReady
+  handler before stopping SoftISP/video so buffers returned during
+  streamOff cannot queue a new Debayer::process for conversion buffers
+  about to be freed (prevents PipelineHandler::stop() assertion crashes
+  and crashes on next stream start when switching cameras).
+- Include each stream range's native maximum size in
+  StreamFormats::sizes(), so PipeWire/GStreamer caps expose the
+  full-resolution debayer output (IMX766 4092x3072, IMX355 3276x2464) in
+  addition to the common discrete resolutions.
+
+---
+ src/ipa/simple/algorithms/agc.cpp          | 122 +++++-
+ src/ipa/simple/algorithms/agc.h            |  10 +
+ src/ipa/simple/ipa_context.h               |   1 +
+ src/ipa/simple/soft_simple.cpp             |  54 +++
+ src/libcamera/pipeline/simple/simple.cpp   | 167 +++++++-
+ src/libcamera/software_isp/debayer_cpu.cpp | 594 ++++++++++++++++++++++++++++-
+ src/libcamera/software_isp/debayer_cpu.h   |  50 +++
+ src/libcamera/stream.cpp                   |  11 +
+ 8 files changed, 982 insertions(+), 27 deletions(-)
+
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index a13a755..7787fc6 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -8,8 +8,13 @@
+ #include "agc.h"
+ 
+ #include <algorithm>
++#include <cerrno>
+ #include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
+ #include <stdint.h>
++#include <sys/stat.h>
+ 
+ #include <libcamera/base/log.h>
+ 
+@@ -61,16 +66,125 @@ static constexpr float kExpProportionalGain = 0.04;
+  */
+ static constexpr float kExpMaxStep = 0.15;
+ 
++static constexpr const char *kNord2tTuneFile = "/run/nord2t/camera-tune.conf";
++
++static char *nord2tTrim(char *s)
++{
++	while (*s == ' ' || *s == '\t')
++		s++;
++	char *end = s + strlen(s);
++	while (end > s && (end[-1] == ' ' || end[-1] == '\t' ||
++			   end[-1] == '\r' || end[-1] == '\n'))
++		*--end = '\0';
++	return s;
++}
++
++static bool nord2tParseFloat(const char *s, float *out)
++{
++	char *end;
++	errno = 0;
++	float v = strtof(s, &end);
++	if (end == s || errno || *nord2tTrim(end))
++		return false;
++	*out = v;
++	return true;
++}
++
+ Agc::Agc()
+ {
+ }
+ 
++void Agc::pollTuneFile()
++{
++	struct stat st;
++
++	if (stat(kNord2tTuneFile, &st) != 0) {
++		if (tuneLoaded_) {
++			maxExposureUs_ = 0;
++			targetMsv_ = kExposureOptimal;
++			tuneLoaded_ = false;
++			LOG(IPASoftExposure, Info)
++				<< "Cleared Nord 2T AE tuning overrides";
++		}
++		return;
++	}
++	if (tuneLoaded_ &&
++	    (uint64_t)st.st_ino == tuneIno_ &&
++	    (int64_t)st.st_size == tuneSize_ &&
++	    (int64_t)st.st_mtim.tv_sec == tuneMtimeSec_ &&
++	    (int64_t)st.st_mtim.tv_nsec == tuneMtimeNsec_)
++		return;
++
++	FILE *file = fopen(kNord2tTuneFile, "r");
++	if (!file)
++		return;
++
++	float maxUs = 0.0f;
++	float targetMsv = kExposureOptimal;
++	char line[1024];
++	while (fgets(line, sizeof(line), file)) {
++		char *comment = strchr(line, '#');
++		if (comment)
++			*comment = '\0';
++		char *eq = strchr(line, '=');
++		if (!eq)
++			continue;
++		*eq = '\0';
++		char *key = nord2tTrim(line);
++		char *val = nord2tTrim(eq + 1);
++		if (!*key || !*val)
++			continue;
++		float f;
++		if (!strcmp(key, "ae_max_exposure_us") && nord2tParseFloat(val, &f))
++			maxUs = f;
++		else if (!strcmp(key, "ae_target_msv") && nord2tParseFloat(val, &f))
++			targetMsv = f;
++	}
++	fclose(file);
++
++	maxExposureUs_ = static_cast<int32_t>(std::clamp(maxUs, 0.0f, 1000000.0f));
++	targetMsv_ = std::clamp(targetMsv, 1.0f, 4.5f);
++	tuneLoaded_ = true;
++	tuneIno_ = st.st_ino;
++	tuneSize_ = st.st_size;
++	tuneMtimeSec_ = st.st_mtim.tv_sec;
++	tuneMtimeNsec_ = st.st_mtim.tv_nsec;
++	LOG(IPASoftExposure, Info)
++		<< "Nord 2T AE max exposure cap " << maxExposureUs_
++		<< " us, target MSV " << targetMsv_;
++}
++
++int32_t Agc::effectiveExposureMax(const IPAContext &context) const
++{
++	int32_t max = context.configuration.agc.exposureMax;
++	if (maxExposureUs_ <= 0)
++		return max;
++	double lineUs = context.configuration.agc.lineDuration.get<std::micro>();
++	if (lineUs <= 0.0)
++		return max;
++	int32_t cap = static_cast<int32_t>(maxExposureUs_ / lineUs);
++	return std::clamp(cap, context.configuration.agc.exposureMin, max);
++}
++
+ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV)
+ {
+ 	int32_t &exposure = frameContext.sensor.exposure;
+ 	double &again = frameContext.sensor.gain;
++	int32_t exposureMax = effectiveExposureMax(context);
++
++	/*
++	 * Enforce the live AE exposure-time cap by moving excess exposure into
++	 * analogue gain, preserving brightness while reducing motion blur.
++	 */
++	if (exposure > exposureMax) {
++		double ratio = static_cast<double>(exposure) / exposureMax;
++		exposure = exposureMax;
++		again = std::min(again * ratio, context.configuration.agc.againMax);
++		context.activeState.agc.exposure = exposure;
++		context.activeState.agc.again = again;
++	}
+ 
+-	double error = kExposureOptimal - exposureMSV;
++	double error = targetMsv_ - exposureMSV;
+ 
+ 	if (std::abs(error) <= kExposureSatisfactory)
+ 		return;
+@@ -86,7 +200,7 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
+ 
+ 	if (factor > 1.0f) {
+ 		/* Scene too dark: increase exposure first, then gain. */
+-		if (exposure < context.configuration.agc.exposureMax) {
++		if (exposure < exposureMax) {
+ 			int32_t next = static_cast<int32_t>(exposure * factor);
+ 			exposure = std::max(next, exposure + 1);
+ 		} else {
+@@ -111,7 +225,7 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
+ 	}
+ 
+ 	exposure = std::clamp(exposure, context.configuration.agc.exposureMin,
+-			      context.configuration.agc.exposureMax);
++			      exposureMax);
+ 	again = std::clamp(again, context.configuration.agc.againMin,
+ 			   context.configuration.agc.againMax);
+ 
+@@ -130,6 +244,8 @@ void Agc::process(IPAContext &context,
+ 		  const SwIspStats *stats,
+ 		  ControlList &metadata)
+ {
++	pollTuneFile();
++
+ 	utils::Duration exposureTime =
+ 		context.configuration.agc.lineDuration * frameContext.sensor.exposure;
+ 	metadata.set(controls::ExposureTime, exposureTime.get<std::micro>());
+diff --git a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+index 112d9f5..3b8722d 100644
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -26,6 +26,16 @@ public:
+ 
+ private:
+ 	void updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV);
++	void pollTuneFile();
++	int32_t effectiveExposureMax(const IPAContext &context) const;
++
++	uint64_t tuneIno_ = 0;
++	int64_t tuneSize_ = -1;
++	int64_t tuneMtimeSec_ = 0;
++	int64_t tuneMtimeNsec_ = 0;
++	bool tuneLoaded_ = false;
++	int32_t maxExposureUs_ = 0;
++	float targetMsv_ = 2.5f;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/ipa_context.h b/src/ipa/simple/ipa_context.h
+index 8ccfacb..897f33a 100644
+--- a/src/ipa/simple/ipa_context.h
++++ b/src/ipa/simple/ipa_context.h
+@@ -29,6 +29,7 @@ struct IPASessionConfiguration {
+ 		int32_t exposureMin, exposureMax;
+ 		double againMin, againMax, again10, againMinStep;
+ 		utils::Duration lineDuration;
++		int32_t vblank;
+ 	} agc;
+ 	struct {
+ 		std::optional<uint8_t> level;
+diff --git a/src/ipa/simple/soft_simple.cpp b/src/ipa/simple/soft_simple.cpp
+index 629e1a3..3adbd5f 100644
+--- a/src/ipa/simple/soft_simple.cpp
++++ b/src/ipa/simple/soft_simple.cpp
+@@ -5,6 +5,7 @@
+  * Simple Software Image Processing Algorithm module
+  */
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <stdint.h>
+ #include <sys/mman.h>
+@@ -224,6 +225,57 @@ int IPASoftSimple::configure(const IPAConfigInfo &configInfo)
+ 	int32_t againMax = gainInfo.max().get<int32_t>();
+ 	int32_t againDef = gainInfo.def().get<int32_t>();
+ 
++	/*
++	 * Nord 2T IMX355: run at 30 fps instead of the 60 fps default so the
++	 * sensor can expose for up to one 30 fps frame period (about twice the
++	 * 60 fps exposure limit) before AE starts raising analogue gain. In dim
++	 * scenes this halves the gain needed for the same brightness and
++	 * significantly reduces noise. The simple pipeline writes VBLANK with
++	 * priority ahead of EXPOSURE (see SimpleCameraData::init()).
++	 *
++	 * IPASoftSimple receives sensorInfo before the pipeline configures the
++	 * sensor format, so its outputSize is from the init mode (full-res).
++	 * The driver keeps maxFrameLength (height + vblankMax) constant across
++	 * modes, so derive the configured height from the current vblank max.
++	 */
++	context_.configuration.agc.vblank = -1;
++	auto vblankIt = sensorInfoMap_.find(V4L2_CID_VBLANK);
++	if (vblankIt != sensorInfoMap_.end()) {
++		const ControlInfo &vblankInfo = vblankIt->second;
++		const IPACameraSensorInfo &info = context_.sensorInfo;
++		const int32_t height = static_cast<int32_t>(info.maxFrameLength) -
++				       vblankInfo.max().get<int32_t>();
++		const int32_t vblankDef = vblankInfo.def().get<int32_t>();
++		/*
++		 * info.outputSize/minLineLength are from the format active when
++		 * the software ISP was created (before configure), so do not
++		 * use them to derive the frame rate. The mainline IMX355
++		 * preview modes default to 60 fps (FLL 1306) and the full-res
++		 * mode to 30 fps (FLL 2615); halve the 60+ fps default frame
++		 * length to reach 30 fps without changing already-slow modes.
++		 */
++		int32_t targetFrameLength = height + vblankDef;
++		if (targetFrameLength <= 1400)
++			targetFrameLength *= 2;
++		if (targetFrameLength <= 700)
++			targetFrameLength *= 2;
++		targetFrameLength = std::clamp(targetFrameLength,
++					       static_cast<int32_t>(info.minFrameLength),
++					       static_cast<int32_t>(info.maxFrameLength));
++		const int32_t exposureOffset = height + vblankDef -
++					       exposureInfo.max().get<int32_t>();
++		const int32_t vblank = std::clamp(targetFrameLength - height,
++						  vblankInfo.min().get<int32_t>(),
++						  vblankInfo.max().get<int32_t>());
++
++		context_.configuration.agc.vblank = vblank;
++		context_.configuration.agc.exposureMax = height + vblank - exposureOffset;
++		LOG(IPASoft, Info)
++			<< "Low-light exposure (30 fps v4): vblank " << vblank
++			<< " (frame length " << height + vblank << "), exposure max "
++			<< context_.configuration.agc.exposureMax;
++	}
++
+ 	if (camHelper_) {
+ 		context_.configuration.agc.againMin = camHelper_->gain(againMin);
+ 		context_.configuration.agc.againMax = camHelper_->gain(againMax);
+@@ -321,6 +373,8 @@ void IPASoftSimple::processStats(const uint32_t frame,
+ 	ControlList ctrls(sensorInfoMap_);
+ 
+ 	auto &againNew = frameContext.sensor.gain;
++	if (context_.configuration.agc.vblank >= 0)
++		ctrls.set(V4L2_CID_VBLANK, context_.configuration.agc.vblank);
+ 	ctrls.set(V4L2_CID_EXPOSURE, frameContext.sensor.exposure);
+ 	ctrls.set(V4L2_CID_ANALOGUE_GAIN,
+ 		  static_cast<int32_t>(camHelper_ ? camHelper_->gainCode(againNew) : againNew));
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index e26f438..a18f47e 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -206,6 +206,7 @@ public:
+ 	void create(Request *request, bool metadataRequested);
+ 	void destroy(uint32_t frame);
+ 	void clear();
++	std::vector<Request *> requests() const;
+ 
+ 	SimpleFrameInfo *find(uint32_t frame);
+ 
+@@ -230,6 +231,15 @@ void SimpleFrames::clear()
+ 	frameInfo_.clear();
+ }
+ 
++std::vector<Request *> SimpleFrames::requests() const
++{
++	std::vector<Request *> requests;
++	requests.reserve(frameInfo_.size());
++	for (const auto &[frame, info] : frameInfo_)
++		requests.push_back(info.request);
++	return requests;
++}
++
+ SimpleFrameInfo *SimpleFrames::find(uint32_t frame)
+ {
+ 	auto info = frameInfo_.find(frame);
+@@ -286,6 +296,7 @@ public:
+ 	SimplePipelineHandler *pipe();
+ 
+ 	int init();
++	int setupRouting();
+ 	int setupLinks();
+ 	int setupFormats(V4L2SubdeviceFormat *format,
+ 			 V4L2Subdevice::Whence whence,
+@@ -348,6 +359,7 @@ public:
+ 	std::map<PixelFormat, std::vector<const Configuration *>> formats_;
+ 
+ 	std::unique_ptr<DelayedControls> delayedCtrls_;
++	int32_t initialVblank_ = -1;
+ 
+ 	std::vector<std::unique_ptr<FrameBuffer>> conversionBuffers_;
+ 	struct RequestOutputs {
+@@ -364,6 +376,7 @@ public:
+ private:
+ 	void tryPipeline(unsigned int code, const Size &size);
+ 	static std::vector<const MediaPad *> routedSourcePads(MediaPad *sink);
++	static bool entitySupportsRouting(MediaEntity *entity);
+ 
+ 	void tryCompleteRequest(Request *request);
+ 	void conversionInputDone(FrameBuffer *buffer);
+@@ -520,6 +533,8 @@ SimpleCameraData::SimpleCameraData(SimplePipelineHandler *pipe,
+ 			pads = routedSourcePads(sinkPad);
+ 			if (!pads.empty())
+ 				supportsRouting = true;
++			else if (entitySupportsRouting(sinkPad->entity()))
++				supportsRouting = true;
+ 		}
+ 
+ 		if (pads.empty()) {
+@@ -569,6 +584,7 @@ SimpleCameraData::SimpleCameraData(SimplePipelineHandler *pipe,
+ 	std::unordered_map<uint32_t, DelayedControls::ControlParams> params = {
+ 		{ V4L2_CID_ANALOGUE_GAIN, { delays.gainDelay, false } },
+ 		{ V4L2_CID_EXPOSURE, { delays.exposureDelay, false } },
++		{ V4L2_CID_VBLANK, { delays.vblankDelay, true } },
+ 	};
+ 	delayedCtrls_ = std::make_unique<DelayedControls>(sensor_->device(), params);
+ 
+@@ -632,6 +648,15 @@ int SimpleCameraData::init()
+ 	video_ = pipe->video(entities_.back().entity);
+ 	ASSERT(video_);
+ 
++	/*
++	 * Select the route from the sensor to the capture device before
++	 * propagating formats; some subdevs only propagate formats along the
++	 * active route.
++	 */
++	ret = setupRouting();
++	if (ret < 0)
++		return ret;
++
+ 	/*
+ 	 * Setup links first as some subdev drivers take active links into
+ 	 * account to propagate TRY formats. Such is life :-(
+@@ -758,6 +783,72 @@ void SimpleCameraData::tryPipeline(unsigned int code, const Size &size)
+ 	}
+ }
+ 
++bool SimpleCameraData::entitySupportsRouting(MediaEntity *entity)
++{
++	if (entity->type() != MediaEntity::Type::V4L2Subdevice)
++		return false;
++
++	std::unique_ptr<V4L2Subdevice> subdev =
++		std::make_unique<V4L2Subdevice>(entity);
++	if (subdev->open() < 0)
++		return false;
++
++	if (!subdev->caps().hasStreams())
++		return false;
++
++	V4L2Subdevice::Routing routing = {};
++	if (subdev->getRouting(&routing, V4L2Subdevice::TryFormat) < 0)
++		return false;
++
++	return !routing.empty();
++}
++
++int SimpleCameraData::setupRouting()
++{
++	SimplePipelineHandler *pipe = SimpleCameraData::pipe();
++
++	for (const Entity &e : entities_) {
++		if (!e.supportsRouting || !e.sink || !e.source)
++			continue;
++
++		V4L2Subdevice *subdev = pipe->subdev(e.entity);
++		if (!subdev)
++			continue;
++
++		/*
++		 * Format enumeration uses the TRY state routing table while
++		 * configuration and streaming use the ACTIVE state, so update
++		 * both.
++		 */
++		for (V4L2Subdevice::Whence whence :
++		     { V4L2Subdevice::TryFormat,
++		       V4L2Subdevice::ActiveFormat }) {
++			V4L2Subdevice::Routing routing = {
++				V4L2Subdevice::Route{
++					{ e.sink->index(), 0 },
++					{ e.source->index(), 0 },
++					V4L2_SUBDEV_ROUTE_FL_ACTIVE,
++				},
++			};
++
++			int ret = subdev->setRouting(&routing, whence);
++			if (ret < 0) {
++				LOG(SimplePipeline, Error)
++					<< "Failed to set route on "
++					<< e.entity->name() << ": "
++					<< strerror(-ret);
++				return ret;
++			}
++
++			LOG(SimplePipeline, Debug)
++				<< "Set route on " << e.entity->name()
++				<< ": " << routing;
++		}
++	}
++
++	return 0;
++}
++
+ int SimpleCameraData::setupLinks()
+ {
+ 	int ret;
+@@ -978,9 +1069,26 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ void SimpleCameraData::clearIncompleteRequests()
+ {
+ 	while (!conversionQueue_.empty()) {
+-		pipe()->cancelRequest(conversionQueue_.front().request);
++		Request *request = conversionQueue_.front().request;
+ 		conversionQueue_.pop();
++		if (request->status() == Request::RequestPending)
++			pipe()->cancelRequest(request);
+ 	}
++
++	/*
++	 * Requests already handed to the software ISP or waiting for IPA
++	 * metadata are no longer in conversionQueue_. Cancel them too so
++	 * PipelineHandler::stop() does not find queued requests left behind.
++	 */
++	for (Request *request : frameInfo_.requests()) {
++		if (request->status() == Request::RequestPending) {
++			LOG(SimplePipeline, Debug)
++				<< "Cancelling incomplete frame request";
++			pipe()->cancelRequest(request);
++		}
++	}
++
++	frameInfo_.clear();
+ }
+ 
+ void SimpleCameraData::tryCompleteRequest(Request *request)
+@@ -1506,9 +1614,14 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 	int ret;
+ 
+ 	/*
+-	 * Configure links on the pipeline and propagate formats from the
++	 * Select the route from the sensor to the capture device, then
++	 * configure links on the pipeline and propagate formats from the
+ 	 * sensor to the video node.
+ 	 */
++	ret = data->setupRouting();
++	if (ret < 0)
++		return ret;
++
+ 	ret = data->setupLinks();
+ 	if (ret < 0)
+ 		return ret;
+@@ -1523,6 +1636,29 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 	if (ret < 0)
+ 		return ret;
+ 
++	/*
++	 * Apply the low-light 30 fps VBLANK before streaming starts so the
++	 * sensor does not run a short default-rate (e.g. 60 fps) burst first.
++	 * The IPA later keeps the same VBLANK through DelayedControls.
++	 */
++	const ControlInfoMap &sensorControls = data->sensor_->controls();
++	auto vblankIt = sensorControls.find(V4L2_CID_VBLANK);
++	if (vblankIt != sensorControls.end()) {
++		const ControlInfo &vblankInfo = vblankIt->second;
++		const int32_t height = format.size.height;
++		const int32_t vblankMin = vblankInfo.min().get<int32_t>();
++		const int32_t vblankMax = vblankInfo.max().get<int32_t>();
++		const int32_t vblankDef = vblankInfo.def().get<int32_t>();
++		int32_t frameLength = height + vblankDef;
++
++		if (frameLength <= 1400)
++			frameLength *= 2;
++		if (frameLength <= 700)
++			frameLength *= 2;
++		data->initialVblank_ = std::clamp(frameLength - height,
++						  vblankMin, vblankMax);
++	}
++
+ 	/* Configure the video node, taking into account any Bayer pattern change. */
+ 	V4L2PixelFormat videoFormat;
+ 	if (format.code == pipeConfig->code) {
+@@ -1664,6 +1800,18 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
+ 
+ 	video->bufferReady.connect(data, &SimpleCameraData::imageBufferReady);
+ 
++	if (data->initialVblank_ >= 0) {
++		ControlList ctrls(data->sensor_->controls());
++		ctrls.set(V4L2_CID_VBLANK, data->initialVblank_);
++		ret = data->sensor_->setControls(&ctrls);
++		if (ret < 0) {
++			LOG(SimplePipeline, Warning)
++				<< "Failed to set initial vblank "
++				<< data->initialVblank_ << ": "
++				<< strerror(-ret);
++		}
++	}
++
+ 	data->delayedCtrls_->reset();
+ 	if (frameStartEmitter) {
+ 		ret = frameStartEmitter->setFrameStartEnabled(true);
+@@ -1715,6 +1863,18 @@ void SimplePipelineHandler::stopDevice(Camera *camera)
+ 							 &DelayedControls::applyControls);
+ 	}
+ 
++	/*
++	 * Disconnect before stopping the software ISP and video stream. The
++	 * ISP stop path returns queued internal buffers to V4L2, and
++	 * streamOff() then emits bufferReady for them; if imageBufferReady
++	 * were still connected while a request is pending in conversionQueue_,
++	 * it would queue a new Debayer::process for a conversion buffer that
++	 * stopDevice() is about to free, crashing when the stream restarts.
++	 */
++	video->bufferReady.disconnect(data, &SimpleCameraData::imageBufferReady);
++	LOG(SimplePipeline, Debug)
++		<< "Stopping stream: disconnected bufferReady before ISP stop";
++
+ 	if (data->useConversion_) {
+ 		if (data->converter_)
+ 			data->converter_->stop();
+@@ -1725,9 +1885,6 @@ void SimplePipelineHandler::stopDevice(Camera *camera)
+ 	video->streamOff();
+ 	video->releaseBuffers();
+ 
+-	video->bufferReady.disconnect(data, &SimpleCameraData::imageBufferReady);
+-
+-	data->frameInfo_.clear();
+ 	data->clearIncompleteRequests();
+ 	data->conversionBuffers_.clear();
+ 
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index 49382b4..430b6db 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -12,8 +12,13 @@
+ #include "debayer_cpu.h"
+ 
+ #include <algorithm>
++#include <cerrno>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
+ #include <stdlib.h>
+ #include <sys/ioctl.h>
++#include <sys/stat.h>
+ #include <utility>
+ 
+ #include <linux/dma-buf.h>
+@@ -30,6 +35,300 @@
+ 
+ namespace libcamera {
+ 
++static constexpr const char *kNord2tTuneFile = "/run/nord2t/camera-tune.conf";
++
++static char *nord2tTrim(char *s)
++{
++	while (*s == ' ' || *s == '\t')
++		s++;
++	char *end = s + strlen(s);
++	while (end > s && (end[-1] == ' ' || end[-1] == '\t' ||
++			   end[-1] == '\r' || end[-1] == '\n'))
++		*--end = '\0';
++	return s;
++}
++
++static bool nord2tParseFloat(const char *s, float *out)
++{
++	char *end;
++	errno = 0;
++	float v = strtof(s, &end);
++	if (end == s || errno || *nord2tTrim(end))
++		return false;
++	*out = v;
++	return true;
++}
++
++/*
++ * Runtime tuning overrides for camera bring-up. A small helper writes
++ * /run/nord2t/camera-tune.conf (key=value lines); this is reloaded while the
++ * camera is streaming so tuning changes apply without rebuilding or
++ * restarting the client. The file is intentionally optional and generic so it
++ * also works for future sensors using the CPU software ISP.
++ */
++void DebayerCpu::pollTuneFile()
++{
++	struct stat st;
++
++	if (stat(kNord2tTuneFile, &st) != 0) {
++		if (tuneLoaded_) {
++			tune_ = TuneOverrides();
++			denoiseThreshold_ = 18;
++			denoiseStrength_ = 256;
++			tuneLoaded_ = false;
++			LOG(Debayer, Info) << "Cleared camera tuning overrides";
++		}
++		return;
++	}
++
++	if (tuneLoaded_ &&
++	    (uint64_t)st.st_ino == tuneIno_ && (int64_t)st.st_size == tuneSize_ &&
++	    (int64_t)st.st_mtim.tv_sec == tuneMtimeSec_ &&
++	    (int64_t)st.st_mtim.tv_nsec == tuneMtimeNsec_)
++		return;
++
++	FILE *file = fopen(kNord2tTuneFile, "r");
++	if (!file)
++		return;
++
++	TuneOverrides t;
++	char line[1024];
++	while (fgets(line, sizeof(line), file)) {
++		char *comment = strchr(line, '#');
++		if (comment)
++			*comment = '\0';
++		char *eq = strchr(line, '=');
++		if (!eq)
++			continue;
++		*eq = '\0';
++		char *key = nord2tTrim(line);
++		char *val = nord2tTrim(eq + 1);
++		if (!*key || !*val)
++			continue;
++
++		float f, ccm[9];
++		if (!strcmp(key, "gamma")) {
++			if (nord2tParseFloat(val, &f)) {
++				t.hasGamma = true;
++				t.gamma = f;
++			}
++		} else if (!strcmp(key, "contrast")) {
++			if (nord2tParseFloat(val, &f)) {
++				t.hasContrast = true;
++				t.contrast = f;
++			}
++		} else if (!strcmp(key, "saturation")) {
++			if (nord2tParseFloat(val, &f)) {
++				t.hasSaturation = true;
++				t.saturation = f;
++			}
++		} else if (!strcmp(key, "ccm_strength")) {
++			if (nord2tParseFloat(val, &f)) {
++				t.hasCcmStrength = true;
++				t.ccmStrength = f;
++			}
++		} else if (!strcmp(key, "blacklevel")) {
++			if (nord2tParseFloat(val, &f)) {
++				t.hasBlackLevel = true;
++				t.blackLevel = f;
++			}
++		} else if (!strcmp(key, "denoise_threshold")) {
++			if (nord2tParseFloat(val, &f)) {
++				t.hasDenoiseThreshold = true;
++				t.denoiseThreshold = f;
++			}
++		} else if (!strcmp(key, "denoise_strength")) {
++			if (nord2tParseFloat(val, &f)) {
++				t.hasDenoiseStrength = true;
++				t.denoiseStrength = f;
++			}
++		} else if (!strcmp(key, "awb_r_scale")) {
++			if (nord2tParseFloat(val, &f)) {
++				t.hasAwbRScale = true;
++				t.awbRScale = f;
++			}
++		} else if (!strcmp(key, "awb_b_scale")) {
++			if (nord2tParseFloat(val, &f)) {
++				t.hasAwbBScale = true;
++				t.awbBScale = f;
++			}
++		} else if (!strcmp(key, "ccm")) {
++			char *cursor = val;
++			bool ok = true;
++			for (unsigned int i = 0; i < 9; i++) {
++				while (*cursor == ' ' || *cursor == '\t' || *cursor == ',')
++					cursor++;
++				char *end;
++				errno = 0;
++				ccm[i] = strtof(cursor, &end);
++				if (end == cursor || errno) {
++					ok = false;
++					break;
++				}
++				cursor = end;
++			}
++			while (*cursor == ' ' || *cursor == '\t' || *cursor == ',')
++				cursor++;
++			if (ok && !*cursor) {
++				t.hasCcm = true;
++				for (unsigned int i = 0; i < 3; i++)
++					for (unsigned int j = 0; j < 3; j++)
++						t.ccm[i][j] = ccm[i * 3 + j];
++			}
++		}
++	}
++	fclose(file);
++
++	auto clampf = [](float v, float lo, float hi) {
++		return std::clamp(v, lo, hi);
++	};
++
++	t.gamma = clampf(t.gamma, 0.1f, 10.0f);
++	t.contrast = clampf(t.contrast, 0.0f, 2.0f);
++	t.saturation = clampf(t.saturation, 0.0f, 2.0f);
++	t.ccmStrength = clampf(t.ccmStrength, 0.0f, 1.0f);
++	t.blackLevel = clampf(t.blackLevel, 0.0f, 255.0f);
++	t.denoiseThreshold = clampf(t.denoiseThreshold, 0.0f, 255.0f);
++	t.denoiseStrength = clampf(t.denoiseStrength, 0.0f, 1.0f);
++	t.awbRScale = clampf(t.awbRScale, 0.25f, 4.0f);
++	t.awbBScale = clampf(t.awbBScale, 0.25f, 4.0f);
++	for (unsigned int i = 0; i < 3; i++)
++		for (unsigned int j = 0; j < 3; j++)
++			t.ccm[i][j] = clampf(t.ccm[i][j], -8.0f, 8.0f);
++
++	tune_ = t;
++	denoiseThreshold_ = t.hasDenoiseThreshold ?
++		static_cast<int>(std::lround(t.denoiseThreshold)) : 18;
++	denoiseStrength_ = t.hasDenoiseStrength ?
++		static_cast<int>(std::lround(t.denoiseStrength * 256.0f)) : 256;
++	tuneLoaded_ = true;
++	tuneIno_ = st.st_ino;
++	tuneSize_ = st.st_size;
++	tuneMtimeSec_ = st.st_mtim.tv_sec;
++	tuneMtimeNsec_ = st.st_mtim.tv_nsec;
++
++	LOG(Debayer, Info) << "Loaded camera tuning overrides from "
++			   << kNord2tTuneFile;
++}
++
++static void nord2tApplySaturation(Matrix<float, 3, 3> &matrix, float saturation)
++{
++	const Matrix<float, 3, 3> rgb2ycbcr{
++		{ 0.256788235294, 0.504129411765, 0.0979058823529,
++		  -0.148223529412, -0.290992156863, 0.439215686275,
++		  0.439215686275, -0.367788235294, -0.0714274509804 }
++	};
++	const Matrix<float, 3, 3> ycbcr2rgb{
++		{ 1.16438356164, 0, 1.59602678571,
++		  1.16438356164, -0.391762290094, -0.812967647235,
++		  1.16438356164, 2.01723214285, 0 }
++	};
++	const Matrix<float, 3, 3> satMatrix{
++		{ 1, 0, 0,
++		  0, saturation, 0,
++		  0, 0, saturation }
++	};
++	matrix = ycbcr2rgb * satMatrix * rgb2ycbcr * matrix;
++}
++
++void DebayerCpu::applyTuneOverrides(DebayerParams &params)
++{
++	if (tune_.hasGamma)
++		params.gamma = 1.0f / tune_.gamma;
++	if (tune_.hasContrast)
++		params.contrastExp = std::tan(std::clamp(
++			tune_.contrast * static_cast<float>(M_PI_4), 0.0f,
++			static_cast<float>(M_PI_2) - 0.00001f));
++	if (tune_.hasBlackLevel)
++		params.blackLevel = RGB<float>(tune_.blackLevel / 255.0f);
++	if (tune_.hasAwbRScale)
++		params.gains.r() *= tune_.awbRScale;
++	if (tune_.hasAwbBScale)
++		params.gains.b() *= tune_.awbBScale;
++
++	Matrix<float, 3, 3> matrix = params.combinedMatrix;
++	if (tune_.hasCcm)
++		matrix = tune_.ccm;
++	if (tune_.hasCcmStrength) {
++		const Matrix<float, 3, 3> identity = Matrix<float, 3, 3>::identity();
++		for (unsigned int i = 0; i < 3; i++)
++			for (unsigned int j = 0; j < 3; j++)
++				matrix[i][j] = identity[i][j] +
++					tune_.ccmStrength * (matrix[i][j] - identity[i][j]);
++	}
++	if (tune_.hasSaturation)
++		nord2tApplySaturation(matrix, tune_.saturation);
++	params.combinedMatrix = matrix;
++}
++
++/*
++ * The MT6893 CAMSV PAK RAW10 output is MediaTek's LSB-first 10-bit packed
++ * layout (4 pixels in 5 bytes, 40-bit little-endian bitstream), not MIPI
++ * CSI-2 RAW10 packing. Unpack one row into 8-bit (10-bit >> 2) pixels so the
++ * regular 8-bit CPU debayer and stats paths can be used.
++ */
++static void unpackMtkRaw10Line(const uint8_t *src, uint8_t *dst, unsigned int width)
++{
++	unsigned int x = 0;
++
++	while (x + 3 < width) {
++		uint64_t bits = (uint64_t)src[0] |
++				((uint64_t)src[1] << 8) |
++				((uint64_t)src[2] << 16) |
++				((uint64_t)src[3] << 24) |
++				((uint64_t)src[4] << 32);
++
++		dst[x + 0] = (bits & 0x3ff) >> 2;
++		dst[x + 1] = ((bits >> 10) & 0x3ff) >> 2;
++		dst[x + 2] = ((bits >> 20) & 0x3ff) >> 2;
++		dst[x + 3] = ((bits >> 30) & 0x3ff) >> 2;
++		src += 5;
++		x += 4;
++	}
++
++	if (x < width) {
++		uint64_t bits = (uint64_t)src[0] |
++				((uint64_t)src[1] << 8) |
++				((uint64_t)src[2] << 16) |
++				((uint64_t)src[3] << 24) |
++				((uint64_t)src[4] << 32);
++
++		for (unsigned int i = 0; x < width; i++, x++)
++			dst[x] = ((bits >> (10 * i)) & 0x3ff) >> 2;
++	}
++}
++
++/*
++ * The MT6893 CAMSV out_mode=2 format is 16-bit little-endian with the 10-bit
++ * sensor sample left-aligned by 4 bits (bits 13:4, the CAMSV 14-bit internal
++ * bus layout). Scale it to 8-bit (10-bit >> 2) so the regular 8-bit CPU
++ * debayer and stats paths can be used. Convert whole lines in the per-thread
++ * line copy path so the uncached CAMSV buffer is read in parallel by the
++ * debayer threads instead of by a single thread over the whole frame.
++ */
++static void convertMtkRaw10LeftAlignedLine(const uint8_t *src, uint8_t *dst,
++					   unsigned int width)
++{
++	unsigned int x = 0;
++
++	for (; x + 3 < width; x += 4) {
++		uint64_t v;
++
++		memcpy(&v, src + 2 * x, sizeof(v));
++		dst[x + 0] = (v >> 6) & 0xff;
++		dst[x + 1] = (v >> 22) & 0xff;
++		dst[x + 2] = (v >> 38) & 0xff;
++		dst[x + 3] = (v >> 54) & 0xff;
++	}
++
++	for (; x < width; x++) {
++		uint16_t v;
++
++		memcpy(&v, src + 2 * x, sizeof(v));
++		dst[x] = v >> 6;
++	}
++}
++
+ /**
+  * \brief Class representing one CPU debayering thread
+  *
+@@ -43,6 +342,8 @@ public:
+ 
+ 	void configure(unsigned int yStart, unsigned int yEnd);
+ 	void process(uint32_t frame, const uint8_t *src, uint8_t *dst);
++	void denoisePrepare(uint8_t *data);
++	void denoiseApply(uint8_t *data);
+ 
+ private:
+ 	void setupInputMemcpy(const uint8_t *linePointers[]);
+@@ -63,6 +364,8 @@ private:
+ 	unsigned int lineBufferIndex_;
+ 	std::vector<uint8_t> lineBuffers_[kMaxLineBuffers];
+ 	bool enableInputMemcpy_;
++	std::vector<uint8_t> denoiseRows_;
++	std::vector<uint8_t> denoiseLuma_;
+ };
+ 
+ /**
+@@ -643,10 +946,64 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
+ 			  const std::vector<std::reference_wrapper<const StreamConfiguration>> &outputCfgs,
+ 			  bool ccmEnabled)
+ {
+-	if (getInputConfig(inputCfg.pixelFormat, inputConfig_) != 0)
++	/*
++	 * Convert MT6893 CAMSV RAW10 formats to the equivalent 8-bit Bayer
++	 * format internally after converting each row in process():
++	 *  - out_mode=1: MediaTek LSB-first 10-bit packed (4 pixels in 5 bytes)
++	 *  - out_mode=2: 16-bit little-endian, 10-bit sample left-aligned by 4
++	 */
++	StreamConfiguration convCfg = inputCfg;
++	bool unpackMtkRaw10 = false;
++	bool convertMtkRaw10LeftAligned = false;
++
++	/*
++	 * PixelFormat implicitly converts to its fourcc in a switch, which cannot
++	 * distinguish the unpacked and packed values sharing a fourcc. Compare
++	 * full PixelFormat values with operator== instead.
++	 */
++	if (convCfg.pixelFormat == formats::SBGGR10_CSI2P) {
++		convCfg.pixelFormat = formats::SBGGR8;
++		unpackMtkRaw10 = true;
++	} else if (convCfg.pixelFormat == formats::SGBRG10_CSI2P) {
++		convCfg.pixelFormat = formats::SGBRG8;
++		unpackMtkRaw10 = true;
++	} else if (convCfg.pixelFormat == formats::SGRBG10_CSI2P) {
++		convCfg.pixelFormat = formats::SGRBG8;
++		unpackMtkRaw10 = true;
++	} else if (convCfg.pixelFormat == formats::SRGGB10_CSI2P) {
++		convCfg.pixelFormat = formats::SRGGB8;
++		unpackMtkRaw10 = true;
++	} else if (convCfg.pixelFormat == formats::SBGGR10) {
++		convCfg.pixelFormat = formats::SBGGR8;
++		convertMtkRaw10LeftAligned = true;
++	} else if (convCfg.pixelFormat == formats::SGBRG10) {
++		convCfg.pixelFormat = formats::SGBRG8;
++		convertMtkRaw10LeftAligned = true;
++	} else if (convCfg.pixelFormat == formats::SGRBG10) {
++		convCfg.pixelFormat = formats::SGRBG8;
++		convertMtkRaw10LeftAligned = true;
++	} else if (convCfg.pixelFormat == formats::SRGGB10) {
++		convCfg.pixelFormat = formats::SRGGB8;
++		convertMtkRaw10LeftAligned = true;
++	}
++
++	if (unpackMtkRaw10 || convertMtkRaw10LeftAligned) {
++		LOG(Debayer, Info) << "MediaTek RAW10 conversion enabled (per-line, denoise v8)";
++		rawStride_ = inputCfg.stride;
++		convCfg.stride = convCfg.size.width;
++	}
++	if (unpackMtkRaw10) {
++		unpackWidth_ = inputCfg.size.width;
++		unpackHeight_ = inputCfg.size.height;
++		unpackedInput_.resize(unpackWidth_ * unpackHeight_);
++	}
++	unpackMtkRaw10_ = unpackMtkRaw10;
++	convertMtkRaw10LeftAligned_ = convertMtkRaw10LeftAligned;
++
++	if (getInputConfig(convCfg.pixelFormat, inputConfig_) != 0)
+ 		return -EINVAL;
+ 
+-	if (stats_->configure(inputCfg, threads_.size()) != 0)
++	if (stats_->configure(convCfg, threads_.size()) != 0)
+ 		return -EINVAL;
+ 
+ 	const Size &statsPatternSize = stats_->patternSize();
+@@ -658,7 +1015,7 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
+ 		return -EINVAL;
+ 	}
+ 
+-	inputConfig_.stride = inputCfg.stride;
++	inputConfig_.stride = convCfg.stride;
+ 
+ 	if (outputCfgs.size() != 1) {
+ 		LOG(Debayer, Error)
+@@ -668,7 +1025,8 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
+ 	}
+ 
+ 	const StreamConfiguration &outputCfg = outputCfgs[0];
+-	SizeRange outSizeRange = sizes(inputCfg.pixelFormat, inputCfg.size);
++	outputPixelFormat_ = outputCfg.pixelFormat;
++	SizeRange outSizeRange = sizes(convCfg.pixelFormat, convCfg.size);
+ 	std::tie(outputConfig_.stride, outputConfig_.frameSize) =
+ 		strideAndFrameSize(outputCfg.pixelFormat, outputCfg.size);
+ 
+@@ -680,7 +1038,7 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
+ 		return -EINVAL;
+ 	}
+ 
+-	int ret = setDebayerFunctions(inputCfg.pixelFormat,
++	int ret = setDebayerFunctions(convCfg.pixelFormat,
+ 				      outputCfg.pixelFormat,
+ 				      ccmEnabled);
+ 	if (ret != 0)
+@@ -738,6 +1096,10 @@ void DebayerCpuThread::configure(unsigned int yStart, unsigned int yEnd)
+ 	yStart_ = yStart;
+ 	yEnd_ = yEnd;
+ 
++	/* MT6893 left-aligned raw input is converted while filling line buffers. */
++	if (debayer_->convertMtkRaw10LeftAligned_)
++		enableInputMemcpy_ = true;
++
+ 	/* pad with patternSize.Width on both left and right side */
+ 	lineBufferPadding_ = inputConfig.patternSize.width * inputConfig.bpp / 8;
+ 	lineBufferLength_ = debayer_->window_.width * inputConfig.bpp / 8 +
+@@ -747,6 +1109,11 @@ void DebayerCpuThread::configure(unsigned int yStart, unsigned int yEnd)
+ 		for (unsigned int i = 0; i <= inputConfig.patternSize.height; i++)
+ 			lineBuffers_[i].resize(lineBufferLength_);
+ 	}
++
++	if (debayer_->convertMtkRaw10LeftAligned_) {
++		denoiseRows_.resize((yEnd_ - yStart_ + 2) * debayer_->outputConfig_.stride);
++		denoiseLuma_.resize((yEnd_ - yStart_ + 2) * debayer_->window_.width);
++	}
+ }
+ 
+ /*
+@@ -795,9 +1162,15 @@ void DebayerCpuThread::setupInputMemcpy(const uint8_t *linePointers[])
+ 		return;
+ 
+ 	for (unsigned int i = 0; i < patternHeight; i++) {
+-		memcpy(lineBuffers_[i].data(),
+-		       linePointers[i + 1] - lineBufferPadding_,
+-		       lineBufferLength_);
++		if (debayer_->convertMtkRaw10LeftAligned_) {
++			convertMtkRaw10LeftAlignedLine(linePointers[i + 1] - 2 * lineBufferPadding_,
++						       lineBuffers_[i].data(),
++						       lineBufferLength_);
++		} else {
++			memcpy(lineBuffers_[i].data(),
++			       linePointers[i + 1] - lineBufferPadding_,
++			       lineBufferLength_);
++		}
+ 		linePointers[i + 1] = lineBuffers_[i].data() + lineBufferPadding_;
+ 	}
+ 
+@@ -813,7 +1186,7 @@ void DebayerCpuThread::shiftLinePointers(const uint8_t *linePointers[], const ui
+ 		linePointers[i] = linePointers[i + 1];
+ 
+ 	linePointers[patternHeight] =
+-		src + (patternHeight / 2) * (int)debayer_->inputConfig_.stride;
++		src + (patternHeight / 2) * (int)debayer_->sourceStride();
+ }
+ 
+ void DebayerCpuThread::memcpyNextLine(const uint8_t *linePointers[])
+@@ -823,9 +1196,15 @@ void DebayerCpuThread::memcpyNextLine(const uint8_t *linePointers[])
+ 	if (!enableInputMemcpy_)
+ 		return;
+ 
+-	memcpy(lineBuffers_[lineBufferIndex_].data(),
+-	       linePointers[patternHeight] - lineBufferPadding_,
+-	       lineBufferLength_);
++	if (debayer_->convertMtkRaw10LeftAligned_) {
++		convertMtkRaw10LeftAlignedLine(linePointers[patternHeight] - 2 * lineBufferPadding_,
++					       lineBuffers_[lineBufferIndex_].data(),
++					       lineBufferLength_);
++	} else {
++		memcpy(lineBuffers_[lineBufferIndex_].data(),
++		       linePointers[patternHeight] - lineBufferPadding_,
++		       lineBufferLength_);
++	}
+ 	linePointers[patternHeight] = lineBuffers_[lineBufferIndex_].data() + lineBufferPadding_;
+ 
+ 	lineBufferIndex_ = (lineBufferIndex_ + 1) % (patternHeight + 1);
+@@ -842,8 +1221,8 @@ void DebayerCpuThread::process(uint32_t frame, const uint8_t *src, uint8_t *dst)
+ 	Rectangle &window = debayer_->window_;
+ 
+ 	/* Adjust src to top left corner of the window */
+-	src += (window.y + yStart_) * debayer_->inputConfig_.stride +
+-	       window.x * debayer_->inputConfig_.bpp / 8;
++	src += (window.y + yStart_) * debayer_->sourceStride() +
++	       window.x * debayer_->sourceBytesPerPixel();
+ 	/* Adjust dst for yStart_ */
+ 	dst += yStart_ * debayer_->outputConfig_.stride;
+ 
+@@ -861,7 +1240,7 @@ void DebayerCpuThread::process(uint32_t frame, const uint8_t *src, uint8_t *dst)
+ void DebayerCpuThread::process2(uint32_t frame, const uint8_t *src, uint8_t *dst)
+ {
+ 	unsigned int outputStride = debayer_->outputConfig_.stride;
+-	unsigned int inputStride = debayer_->inputConfig_.stride;
++	unsigned int inputStride = debayer_->sourceStride();
+ 	Rectangle &window = debayer_->window_;
+ 	unsigned int yEnd = yEnd_;
+ 	/* Holds [0] previous- [1] current- [2] next-line */
+@@ -927,7 +1306,7 @@ void DebayerCpuThread::process2(uint32_t frame, const uint8_t *src, uint8_t *dst
+ void DebayerCpuThread::process4(uint32_t frame, const uint8_t *src, uint8_t *dst)
+ {
+ 	unsigned int outputStride = debayer_->outputConfig_.stride;
+-	unsigned int inputStride = debayer_->inputConfig_.stride;
++	unsigned int inputStride = debayer_->sourceStride();
+ 
+ 	/*
+ 	 * This holds pointers to [0] 2-lines-up [1] 1-line-up [2] current-line
+@@ -995,6 +1374,137 @@ void DebayerCpu::updateGammaTable(const DebayerParams &params)
+ 	}
+ }
+ 
++static unsigned int mtkOutputBytesPerPixel(PixelFormat format)
++{
++	if (format == formats::XRGB8888 || format == formats::ARGB8888 ||
++	    format == formats::XBGR8888 || format == formats::ABGR8888)
++		return 4;
++
++	return 3;
++}
++
++/*
++ * Light edge-preserving 3x3 denoise for the MT6893 CAMSV 10-bit path, which
++ * has no hardware denoise and uses up to 16x analogue gain in dim scenes.
++ * Debayer threads first copy their row band (with one halo row on each side)
++ * into cached memory, then filter it in place in the output buffer. This
++ * keeps the DMA buffer access sequential and parallel, and avoids reading
++ * already-filtered neighbour pixels. Pixels whose luma differs from the
++ * centre by more than the threshold (edges) are left out of the average.
++ */
++void DebayerCpuThread::denoisePrepare(uint8_t *data)
++{
++	DebayerCpu *debayer = debayer_;
++	const unsigned int width = debayer->window_.width;
++	const unsigned int height = debayer->window_.height;
++	const unsigned int stride = debayer->outputConfig_.stride;
++	const unsigned int bpp = mtkOutputBytesPerPixel(debayer->outputPixelFormat_);
++	const unsigned int rowCount = yEnd_ - yStart_ + 2;
++
++	for (unsigned int i = 0; i < rowCount; i++) {
++		int sy = (int)yStart_ - 1 + (int)i;
++		sy = std::clamp(sy, 0, (int)height - 1);
++		const uint8_t *src = data + (unsigned int)sy * stride;
++		uint8_t *row = denoiseRows_.data() + i * stride;
++		uint8_t *luma = denoiseLuma_.data() + i * width;
++
++		memcpy(row, src, width * bpp);
++		for (unsigned int x = 0; x < width; x++) {
++			const uint8_t *p = row + x * bpp;
++
++			luma[x] = (p[0] + 2 * p[1] + p[2] + 2) >> 2;
++		}
++	}
++
++	debayer->workPendingMutex_.lock();
++	debayer->workPending_ &= ~(1 << threadIndex_);
++	debayer->workPendingMutex_.unlock();
++	debayer->workPendingCv_.notify_one();
++}
++
++void DebayerCpuThread::denoiseApply(uint8_t *data)
++{
++	DebayerCpu *debayer = debayer_;
++	const unsigned int width = debayer->window_.width;
++	const unsigned int stride = debayer->outputConfig_.stride;
++	const unsigned int bpp = mtkOutputBytesPerPixel(debayer->outputPixelFormat_);
++	const int threshold = debayer->denoiseThreshold_;
++	const int strength = debayer->denoiseStrength_;
++	static constexpr uint32_t inv[6] = {
++		0, 65536u, 32768u, 21845u, 16384u, 13107u,
++	};
++
++	for (unsigned int y = yStart_; y < yEnd_; y++) {
++		const unsigned int dy = y - yStart_;
++		const uint8_t *prevRow = denoiseRows_.data() + dy * stride;
++		const uint8_t *currRow = denoiseRows_.data() + (dy + 1) * stride;
++		const uint8_t *nextRow = denoiseRows_.data() + (dy + 2) * stride;
++		const uint8_t *prevLuma = denoiseLuma_.data() + dy * width;
++		const uint8_t *currLuma = denoiseLuma_.data() + (dy + 1) * width;
++		const uint8_t *nextLuma = denoiseLuma_.data() + (dy + 2) * width;
++		uint8_t *outRow = data + y * stride;
++
++		for (unsigned int x = 0; x < width; x++) {
++			const uint8_t *center = currRow + x * bpp;
++			const int cl = currLuma[x];
++			unsigned int sr = center[0];
++			unsigned int sg = center[1];
++			unsigned int sb = center[2];
++			unsigned int n = 1;
++			const uint8_t *p;
++
++			if (x && std::abs((int)currLuma[x - 1] - cl) <= threshold) {
++				p = center - bpp;
++				sr += p[0];
++				sg += p[1];
++				sb += p[2];
++				n++;
++			}
++			if (x + 1 < width &&
++			    std::abs((int)currLuma[x + 1] - cl) <= threshold) {
++				p = center + bpp;
++				sr += p[0];
++				sg += p[1];
++				sb += p[2];
++				n++;
++			}
++			if (std::abs((int)prevLuma[x] - cl) <= threshold) {
++				p = prevRow + x * bpp;
++				sr += p[0];
++				sg += p[1];
++				sb += p[2];
++				n++;
++			}
++			if (std::abs((int)nextLuma[x] - cl) <= threshold) {
++				p = nextRow + x * bpp;
++				sr += p[0];
++				sg += p[1];
++				sb += p[2];
++				n++;
++			}
++
++			unsigned int fr = (sr * inv[n] + 32768) >> 16;
++			unsigned int fg = (sg * inv[n] + 32768) >> 16;
++			unsigned int fb = (sb * inv[n] + 32768) >> 16;
++			if (strength < 256) {
++				fr = (center[0] * (256 - strength) + fr * strength + 128) >> 8;
++				fg = (center[1] * (256 - strength) + fg * strength + 128) >> 8;
++				fb = (center[2] * (256 - strength) + fb * strength + 128) >> 8;
++			}
++
++			uint8_t *out = outRow + x * bpp;
++			out[0] = fr;
++			out[1] = fg;
++			out[2] = fb;
++		}
++	}
++
++	debayer->workPendingMutex_.lock();
++	debayer->workPending_ &= ~(1 << threadIndex_);
++	debayer->workPendingMutex_.unlock();
++	debayer->workPendingCv_.notify_one();
++}
++
+ void DebayerCpu::updateLookupTables(const DebayerParams &params)
+ {
+ 	const bool gammaUpdateNeeded =
+@@ -1073,7 +1583,10 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 
+ 	dmaSyncBegin(dmaSyncers, input, output);
+ 
+-	updateLookupTables(params);
++	pollTuneFile();
++	DebayerParams tunedParams = params;
++	applyTuneOverrides(tunedParams);
++	updateLookupTables(tunedParams);
+ 
+ 	/* Copy metadata from the input buffer */
+ 	FrameMetadata &metadata = output->_d()->metadata();
+@@ -1082,7 +1595,9 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	metadata.timestamp = input->metadata().timestamp;
+ 
+ 	MappedFrameBuffer in(input, MappedFrameBuffer::MapFlag::Read);
+-	MappedFrameBuffer out(output, MappedFrameBuffer::MapFlag::Write);
++	MappedFrameBuffer out(output, convertMtkRaw10LeftAligned_ ?
++				     MappedFrameBuffer::MapFlag::ReadWrite :
++				     MappedFrameBuffer::MapFlag::Write);
+ 	if (!in.isValid() || !out.isValid()) {
+ 		LOG(Debayer, Error) << "mmap-ing buffer(s) failed";
+ 		metadata.status = FrameMetadata::FrameError;
+@@ -1095,10 +1610,21 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	workPending_ = (1 << threads_.size()) - 1;
+ 	workPendingMutex_.unlock();
+ 
++	const uint8_t *inputData = in.planes()[0].data();
++
++	if (unpackMtkRaw10_) {
++		for (unsigned int y = 0; y < unpackHeight_; y++) {
++			unpackMtkRaw10Line(inputData + y * rawStride_,
++					   unpackedInput_.data() + y * unpackWidth_,
++					   unpackWidth_);
++		}
++		inputData = unpackedInput_.data();
++	}
++
+ 	for (auto &thread : threads_)
+ 		thread->invokeMethod(&DebayerCpuThread::process,
+ 				     ConnectionTypeQueued, frame,
+-				     in.planes()[0].data(), out.planes()[0].data());
++				     inputData, out.planes()[0].data());
+ 
+ 	{
+ 		MutexLocker locker(workPendingMutex_);
+@@ -1111,6 +1637,36 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 
+ 	dmaSyncers.clear();
+ 
++	if (convertMtkRaw10LeftAligned_ && denoiseStrength_ > 0) {
++		uint8_t *outData = out.planes()[0].data();
++
++		workPendingMutex_.lock();
++		workPending_ = (1 << threads_.size()) - 1;
++		workPendingMutex_.unlock();
++		for (auto &thread : threads_)
++			thread->invokeMethod(&DebayerCpuThread::denoisePrepare,
++					     ConnectionTypeQueued, outData);
++		{
++			MutexLocker locker(workPendingMutex_);
++			workPendingCv_.wait(locker, [&]() LIBCAMERA_TSA_REQUIRES(workPendingMutex_) {
++				return workPending_ == 0;
++			});
++		}
++
++		workPendingMutex_.lock();
++		workPending_ = (1 << threads_.size()) - 1;
++		workPendingMutex_.unlock();
++		for (auto &thread : threads_)
++			thread->invokeMethod(&DebayerCpuThread::denoiseApply,
++					     ConnectionTypeQueued, outData);
++		{
++			MutexLocker locker(workPendingMutex_);
++			workPendingCv_.wait(locker, [&]() LIBCAMERA_TSA_REQUIRES(workPendingMutex_) {
++				return workPending_ == 0;
++			});
++		}
++	}
++
+ 	/* Measure before emitting signals */
+ 	bench_.finishFrame();
+ 
+diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
+index 5281c65..8f8ca4c 100644
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -120,6 +120,16 @@ private:
+ 	template<bool addAlphaByte, bool ccmEnabled>
+ 	void debayer12P_RGRG_BGR888(uint8_t *dst, const uint8_t *src[]);
+ 
++	unsigned int sourceStride() const
++	{
++		return convertMtkRaw10LeftAligned_ ? rawStride_ : inputConfig_.stride;
++	}
++
++	unsigned int sourceBytesPerPixel() const
++	{
++		return convertMtkRaw10LeftAligned_ ? 2 : inputConfig_.bpp / 8;
++	}
++
+ 	static int getInputConfig(PixelFormat inputFormat, DebayerInputConfig &config);
+ 	static int getOutputConfig(PixelFormat outputFormat, DebayerOutputConfig &config);
+ 	int setupStandardBayerOrder(BayerFormat::Order order);
+@@ -149,11 +159,51 @@ private:
+ 	bool ccmEnabled_;
+ 	DebayerParams params_;
+ 
++	struct TuneOverrides {
++		bool hasGamma = false;
++		float gamma = 2.2f;
++		bool hasContrast = false;
++		float contrast = 1.0f;
++		bool hasSaturation = false;
++		float saturation = 1.0f;
++		bool hasCcm = false;
++		Matrix<float, 3, 3> ccm = Matrix<float, 3, 3>::identity();
++		bool hasCcmStrength = false;
++		float ccmStrength = 1.0f;
++		bool hasBlackLevel = false;
++		float blackLevel = 16.0f;
++		bool hasAwbRScale = false;
++		float awbRScale = 1.0f;
++		bool hasAwbBScale = false;
++		float awbBScale = 1.0f;
++		bool hasDenoiseThreshold = false;
++		float denoiseThreshold = 18.0f;
++		bool hasDenoiseStrength = false;
++		float denoiseStrength = 1.0f;
++	};
++	TuneOverrides tune_;
++	bool tuneLoaded_ = false;
++	uint64_t tuneIno_ = 0;
++	int64_t tuneSize_ = -1;
++	int64_t tuneMtimeSec_ = 0;
++	int64_t tuneMtimeNsec_ = 0;
++	int denoiseThreshold_ = 18;
++	int denoiseStrength_ = 256;
++
++	void pollTuneFile();
++	void applyTuneOverrides(DebayerParams &params);
++
+ 	debayerFn debayer0_;
+ 	debayerFn debayer1_;
+ 	debayerFn debayer2_;
+ 	debayerFn debayer3_;
+ 	Rectangle window_;
++	bool unpackMtkRaw10_ = false;
++	bool convertMtkRaw10LeftAligned_ = false;
++	unsigned int rawStride_ = 0;
++	unsigned int unpackWidth_ = 0;
++	unsigned int unpackHeight_ = 0;
++	std::vector<uint8_t> unpackedInput_;
+ 	std::unique_ptr<SwStatsCpu> stats_;
+ 	unsigned int xShift_; /* Offset of 0/1 applied to window_.x */
+ 
+diff --git a/src/libcamera/stream.cpp b/src/libcamera/stream.cpp
+index be0c80c..969399e 100644
+--- a/src/libcamera/stream.cpp
++++ b/src/libcamera/stream.cpp
+@@ -222,6 +222,17 @@ std::vector<Size> StreamFormats::sizes(const PixelFormat &pixelformat) const
+ 		for (const Size &size : rangeDiscreteSizes)
+ 			if (limit.contains(size))
+ 				sizes.push_back(size);
++
++		/*
++		 * Keep the native maximum size advertised as well, so consumers
++		 * (including PipeWire/GStreamer) can negotiate the full sensor
++		 * resolution even when it is not in the common size list.
++		 */
++		if (std::find(sizes.begin(), sizes.end(), limit.max) == sizes.end()) {
++			LOG(Stream, Debug)
++				<< "Including native range maximum " << limit.max;
++			sizes.push_back(limit.max);
++		}
+ 	}
+ 
+ 	std::sort(sizes.begin(), sizes.end());

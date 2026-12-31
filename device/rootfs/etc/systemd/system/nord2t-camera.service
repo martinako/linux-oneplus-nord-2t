@@ -1,0 +1,14 @@
+[Unit]
+Description=Nord 2T: cameras (IMX355/IMX766/IMX615, AK7377, SENINF/CAMSV)
+ConditionPathExists=/usr/local/lib/nord2t/%v/nord2t_fan53870.ko
+After=systemd-udevd.service
+Before=gdm.service display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nord2t-camera
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target

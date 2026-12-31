@@ -1,0 +1,4 @@
+# Camera capture/media nodes default to GROUP="video" (50-udev-default.rules).
+# libcamera's software ISP also needs the udmabuf dma-buf provider, which the
+# generic rules assign to kvm; put it in video too so the desktop user can use it.
+SUBSYSTEM=="misc", KERNEL=="udmabuf", GROUP="video", MODE="0660"
